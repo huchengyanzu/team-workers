@@ -10,8 +10,7 @@
 多用户权限：
   - 用户存 users 表（admin/user 两种角色），每个用户独立 control_token
   - 设备与任务带 owner_id；所有 API 按 owner 隔离，用户只能看/控自己的设备
-  - 审计日志按月分表且无 owner_id 列，按 actor（本人邮箱/本人设备 ID）与
-    target（本人设备 ID）隔离可见范围；管理员可看全量日志
+  - 审计日志按月分表，用操作者和目标所属用户的 ID 隔离可见范围；管理员可看全量日志
   - 旧单管理员（settings 表）首次启动自动迁移为 users 表的 admin，现有设备归其所有
 
 公网安全口径：
@@ -33,6 +32,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -40,6 +40,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -50,6 +51,8 @@ from security import (
 )
 import user_store as US
 import mailer
+
+DEFAULT_TRUSTED_PROXIES = frozenset(map(ipaddress.ip_address, ("127.0.0.1", "::1")))
 
 HEARTBEAT_TIMEOUT = 90  # 秒：超过此值无心跳视为离线
 TASK_TIMEOUT = 15       # 秒：同步等待任务结果的超时
@@ -77,10 +80,17 @@ def hash_key(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-def client_ip(headers: dict) -> str:
-    # 只信直连对端；X-Forwarded-For 仅在受信任反代后由 Caddy 覆盖后才可信，
-    # 原型阶段不解析该头，避免伪造绕过来源锁定。
-    return headers.get("x-real-ip", "")[:64] or "-"
+def client_ip(headers: dict, peer_ip: str = "", trusted_proxies=DEFAULT_TRUSTED_PROXIES) -> str:
+    try:
+        peer = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return "-"
+    if peer in trusted_proxies:
+        try:
+            return str(ipaddress.ip_address(headers.get("x-real-ip", "")))
+        except ValueError:
+            pass
+    return str(peer)
 
 
 def parse_cookies(raw: str) -> dict:
@@ -196,6 +206,7 @@ class DeviceConn:
     platform: str = ""
     info: dict | None = None
     last_seen: float = 0.0
+    owner_id: int = 0
 
 
 class Hub:
@@ -281,18 +292,22 @@ class Hub:
             return False
         self._x("DELETE FROM devices WHERE device_id=? AND owner_id=?", (device_id, owner_id))
         self._x("DELETE FROM tasks WHERE device_id=? AND owner_id=?", (device_id, owner_id))
-        if device_id in self.conns:
-            asyncio.create_task(self.conns[device_id].ws.close(code=4003, reason="deleted"))
+        self._disconnect_device(device_id, 4003, "deleted")
         return True
 
     def device_by_key(self, device_id: str, key: str) -> dict | None:
         rows = self._q(
-            "SELECT device_id,display_name,platform,enabled FROM devices WHERE device_id=? AND key_hash=?",
+            "SELECT device_id,display_name,platform,enabled,owner_id FROM devices WHERE device_id=? AND key_hash=?",
             (device_id, hash_key(key)),
         )
         if not rows or not rows[0][3]:
             return None
-        return {"device_id": rows[0][0], "display_name": rows[0][1], "platform": rows[0][2]}
+        return {"device_id": rows[0][0], "display_name": rows[0][1],
+                "platform": rows[0][2], "owner_id": rows[0][4] or 0}
+
+    def device_owner_id(self, device_id: str) -> int:
+        rows = self._q("SELECT owner_id FROM devices WHERE device_id=?", (device_id,))
+        return (rows[0][0] or 0) if rows else 0
 
     def list_devices(self, owner_id: int) -> list[dict]:
         rows = self._q(
@@ -343,8 +358,8 @@ class Hub:
             return False
         self._x("UPDATE devices SET enabled=? WHERE device_id=? AND owner_id=?",
                 (1 if enabled else 0, device_id, owner_id))
-        if not enabled and device_id in self.conns:
-            asyncio.create_task(self.conns[device_id].ws.close(code=4001, reason="disabled"))
+        if not enabled:
+            self._disconnect_device(device_id, 4001, "disabled")
         return True
 
     def reset_device_key(self, device_id: str, owner_id: int) -> str | None:
@@ -353,8 +368,7 @@ class Hub:
         key = secrets.token_urlsafe(32)
         self._x("UPDATE devices SET key_hash=? WHERE device_id=? AND owner_id=?",
                 (hash_key(key), device_id, owner_id))
-        if device_id in self.conns:
-            asyncio.create_task(self.conns[device_id].ws.close(code=4002, reason="key reset"))
+        self._disconnect_device(device_id, 4002, "key reset")
         return key
 
     def rename_device(self, device_id: str, new_name: str, owner_id: int) -> tuple[bool, str, str]:
@@ -421,8 +435,16 @@ class Hub:
         }
 
     # ---------- WebSocket 设备通道 ----------
+    def _disconnect_device(self, device_id: str, code: int, reason: str) -> None:
+        conn = self.conns.pop(device_id, None)
+        if conn is not None:
+            asyncio.create_task(conn.ws.close(code=code, reason=reason))
+            self.update_device_state(device_id, "offline", None)
+            self.audit.log("device_offline", actor=device_id, ip="-", target=device_id,
+                           actor_id=0, target_owner_id=conn.owner_id)
+
     async def device_handler(self, ws) -> None:
-        device_id = None
+        conn = None
         try:
             raw = await asyncio.wait_for(ws.recv(), timeout=15)
             auth = json.loads(raw)
@@ -436,25 +458,29 @@ class Hub:
             device_id = device["device_id"]
             platform = auth.get("platform", device["platform"] or "")
             info = auth.get("info") or {}
-            self.conns[device_id] = DeviceConn(
+            previous = self.conns.get(device_id)
+            conn = DeviceConn(
                 device_id=device_id, ws=ws, platform=platform,
-                info=info, last_seen=time.time(),
+                info=info, last_seen=time.time(), owner_id=device.get("owner_id", 0),
             )
+            self.conns[device_id] = conn
+            if previous is not None:
+                asyncio.create_task(previous.ws.close(code=4000, reason="replaced"))
             self.update_device_state(device_id, "online", info)
             self.audit.log("device_online", actor=device_id, ip="-", target=device_id,
-                           detail="platform=%s" % platform)
+                           detail="platform=%s" % platform, actor_id=0, target_owner_id=conn.owner_id)
             await ws.send(json.dumps({"type": "auth_ack", "ok": True, "device_id": device_id}))
 
             async for raw in ws:
+                if self.conns.get(device_id) is not conn:
+                    break
                 try:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
                 if msg.get("type") == "heartbeat":
-                    conn = self.conns.get(device_id)
-                    if conn:
-                        conn.info = msg.get("info") or conn.info
-                        conn.last_seen = time.time()
+                    conn.info = msg.get("info") or conn.info
+                    conn.last_seen = time.time()
                     self.update_device_state(device_id, "online", msg.get("info") or {})
                 elif msg.get("type") == "result":
                     task_id = msg.get("task_id")
@@ -466,8 +492,8 @@ class Hub:
                     # 越权保护：设备只能回传自己任务的结果，不得篡改他人任务
                     if not self.set_task_state(task_id, state, result=result, device_id=device_id):
                         self.audit.log("task_result_rejected", actor=device_id, ip="-",
-                                           target=str(task_id), result="fail",
-                                           detail="task does not belong to this device")
+                                      target=str(task_id), result="fail", actor_id=0,
+                                      target_owner_id=conn.owner_id, detail="task does not belong to this device")
                         continue
                     fut = self.pending.get(task_id)
                     if fut and not fut.done():
@@ -475,10 +501,11 @@ class Hub:
         except Exception:
             pass
         finally:
-            if device_id and device_id in self.conns:
+            if conn is not None and self.conns.get(device_id) is conn:
                 del self.conns[device_id]
                 self.update_device_state(device_id, "offline", None)
-                self.audit.log("device_offline", actor=device_id, ip="-", target=device_id)
+                self.audit.log("device_offline", actor=device_id, ip="-", target=device_id,
+                               actor_id=0, target_owner_id=conn.owner_id)
 
     # ---------- 指令下发 ----------
     async def dispatch_task(self, device_id: str, tool: str, arguments: dict,
@@ -515,11 +542,12 @@ class HttpApi:
              "file_read", "file_write", "file_list")
 
     def __init__(self, hub: Hub, db_path: str, control_token: str,
-                 secure_cookie: bool = False):
+                 secure_cookie: bool = False, trusted_proxies=DEFAULT_TRUSTED_PROXIES):
         self.hub = hub
         self.db_path = db_path
         self.control_token = control_token
         self.secure_cookie = secure_cookie
+        self.trusted_proxies = frozenset(ipaddress.ip_address(addr) for addr in trusted_proxies)
         self.captcha = CaptchaStore()
         self.sessions = SessionStore()
         self.guard = LoginGuard()
@@ -531,12 +559,18 @@ class HttpApi:
         u = US.get_by_token(self.db_path, headers.get("x-control-token", ""))
         return u if (u and u["enabled"]) else None
 
-    def _session_user(self, cookies: dict) -> dict | None:
-        s = self.sessions.get(cookies.get("session", ""))
-        if not s:
-            return None
-        u = US.get_by_username(self.db_path, s["username"])
-        return u if (u and u["enabled"]) else None
+    def _authenticate(self, headers: dict, cookies: dict) -> tuple[dict | None, str, dict | None]:
+        sid = cookies.get("session", "")
+        session = self.sessions.get(sid)
+        if session is not None:
+            # 旧会话没有不可变的账号标识，邮箱不足以证明账号仍是同一个。
+            uid = session.get("user_id")
+            user = US.get_by_id(self.db_path, uid) if uid else None
+            if user and user["enabled"]:
+                return user, "session", session
+            self.sessions.destroy(sid)
+        user = self._token_user(headers)
+        return user, "token" if user else "", None
 
     @staticmethod
     def _actor(user: dict) -> str:
@@ -546,15 +580,7 @@ class HttpApi:
         return user["role"] == "admin"
 
     def _log_scope(self, user: dict) -> dict | None:
-        """日志可见范围：管理员看全部；普通用户只看自己 + 自己名下的设备。
-
-        日志表没有 owner_id 列，actor 存用户邮箱或设备 ID，target 常存设备 ID，
-        因此用「本人邮箱 + 本人设备 ID」同时匹配 actor 和 target 来界定归属。
-        """
-        if self._require_admin(user):
-            return None
-        device_ids = [d["device_id"] for d in self.hub.list_devices(user["id"])]
-        return {"actors": [user["username"], *device_ids], "targets": device_ids}
+        return None if self._require_admin(user) else {"user_id": user["id"]}
 
     def _static(self, name: str) -> Response:
         allowed = {"login.html", "admin.html", "theme.css", "favicon.png"}
@@ -630,8 +656,10 @@ class HttpApi:
                 if not isinstance(body, dict):
                     body = {}
                 u = urlparse(target)
+                peer = writer.get_extra_info("peername")
                 resp = await self.route(method, u.path, parse_qs(u.query), body,
-                                        headers, parse_cookies(headers.get("cookie", "")))
+                                        headers, parse_cookies(headers.get("cookie", "")),
+                                        peer_ip=peer[0] if peer else "")
             self._write(writer, resp)
         except Exception as exc:
             self._write(writer, json_resp(500, {"error": str(exc)}))
@@ -658,8 +686,8 @@ class HttpApi:
 
     # ---------- 路由 ----------
     async def route(self, method: str, path: str, query: dict, body: dict,
-                    headers: dict, cookies: dict) -> Response:
-        ip = client_ip(headers)
+                    headers: dict, cookies: dict, *, peer_ip: str = "") -> Response:
+        ip = client_ip(headers, peer_ip, self.trusted_proxies)
 
         # ===== 公开资源（免登录）=====
         # 浏览器默认请求 /favicon.ico；统一用新图标 PNG 返回（浏览器接受 image/png）
@@ -687,23 +715,27 @@ class HttpApi:
                 self.hub.audit.log("register_code_fail", actor=email or "-", ip=ip,
                                    detail=err, result="fail")
                 return json_resp(400, {"ok": False, "error": err})
+            accepted = json_resp(200, {"ok": True, "message": "验证码已发送到邮箱"})
+            if code is None:
+                return accepted
             if not mailer.email_configured():
-                self.hub.audit.log("register_mail_unconfigured", actor=email or "-",
-                                   ip=ip, result="fail")
-                return json_resp(503, {"ok": False,
-                                       "error": "服务端邮件未配置，请联系管理员开通注册"})
-            sent = await asyncio.get_running_loop().run_in_executor(
-                None, mailer.send_email, email,
-                "team-workers 注册验证码",
-                "您好，\n\n您正在注册 team-workers，验证码为：%s\n\n"
-                "验证码 5 分钟内有效，请尽快填写。若非本人操作请忽略此邮件。" % code,
-                mailer.verification_code_html(code, "您好，您正在注册 team-workers 账号，请使用下方验证码完成注册。"),
-            )
-            if not sent:
+                self.hub.audit.log("register_mail_unconfigured", actor=email, ip=ip, result="fail")
+                return accepted
+            try:
+                sent = await asyncio.get_running_loop().run_in_executor(
+                    None, mailer.send_email, email,
+                    "team-workers 注册验证码",
+                    "您好，\n\n您正在注册 team-workers，验证码为：%s\n\n"
+                    "验证码 5 分钟内有效，请尽快填写。若非本人操作请忽略此邮件。" % code,
+                    mailer.verification_code_html(code, "您好，您正在注册 team-workers 账号，请使用下方验证码完成注册。"),
+                )
+            except Exception:
+                sent = False
+            if sent:
+                self.hub.audit.log("register_code_sent", actor=email, ip=ip, result="ok")
+            else:
                 self.hub.audit.log("register_mail_fail", actor=email, ip=ip, result="fail")
-                return json_resp(502, {"ok": False, "error": "验证码邮件发送失败，请稍后重试"})
-            self.hub.audit.log("register_code_sent", actor=email, ip=ip, result="ok")
-            return json_resp(200, {"ok": True, "message": "验证码已发送到邮箱"})
+            return accepted
 
         if method == "POST" and path == "/api/register/verify":
             email = str(body.get("email", "")).strip().lower()
@@ -719,7 +751,7 @@ class HttpApi:
                 self.hub.audit.log("register_fail", actor=email or "-",
                                    ip=ip, detail=err, result="fail")
                 return json_resp(400, {"ok": False, "error": err})
-            self.hub.audit.log("register_ok", actor=email, ip=ip, result="ok")
+            self.hub.audit.log("register_ok", actor=email, actor_id=user["id"], ip=ip, result="ok")
             # token 仅此一次返回，用户需保存；不写入任何日志
             return json_resp(200, {
                 "ok": True, "email": email,
@@ -734,8 +766,7 @@ class HttpApi:
             return await self._forgot_reset(body, ip)
 
         # ===== 需鉴权 =====
-        session = self.sessions.get(cookies.get("session", ""))
-        user = self._session_user(cookies) or self._token_user(headers)
+        user, via, session = self._authenticate(headers, cookies)
         if not user:
             if path.endswith(".html"):
                 return redirect("/login.html")
@@ -743,10 +774,11 @@ class HttpApi:
         actor = self._actor(user)
         src_ip = session["ip"] if session else ip
         owner_id = user["id"]
+        audit = partial(self.hub.audit.log, actor=actor, actor_id=owner_id, ip=src_ip)
 
         if method == "POST" and path == "/api/logout" and session:
             self.sessions.destroy(cookies.get("session", ""))
-            self.hub.audit.log("logout", actor=actor, ip=src_ip)
+            audit("logout")
             return json_resp(200, {"ok": True}, {
                 "Set-Cookie": cookie_header("session", "", self.secure_cookie, 0),
             })
@@ -757,23 +789,22 @@ class HttpApi:
             old_pwd = str(body.get("old_password", ""))
             new_pwd = str(body.get("new_password", ""))
             if not PasswordHasher.verify(old_pwd, user["salt"], user["password_hash"]):
-                self.hub.audit.log("password_change", actor=actor, ip=src_ip,
-                                   detail="旧密码错误", result="fail")
+                audit("password_change",
+                      detail="旧密码错误", result="fail")
                 return json_resp(401, {"ok": False, "error": "当前密码不正确"})
             strength = check_password_strength(new_pwd)
             if strength:
                 return json_resp(400, {"ok": False, "error": strength})
             US.set_password(self.db_path, owner_id, new_pwd)
-            # 改密后销毁当前会话，强制用新密码重新登录
-            self.sessions.destroy(cookies.get("session", ""))
-            self.hub.audit.log("password_change", actor=actor, ip=src_ip, result="ok")
+            self.sessions.destroy_by_user(owner_id)
+            audit("password_change", result="ok")
             return json_resp(200, {"ok": True, "message": "密码已修改，请用新密码重新登录"}, {
                 "Set-Cookie": cookie_header("session", "", self.secure_cookie, 0),
             })
         if method == "GET" and path == "/api/session":
             return json_resp(200, {"username": actor, "email": user["username"],
                                    "id": user["id"], "role": user["role"],
-                                   "via": "session" if session else "token"})
+                                   "via": via})
         if method == "GET" and path == "/admin.html":
             return self._static("admin.html")
 
@@ -789,31 +820,32 @@ class HttpApi:
             created = self.hub.create_device(name, plat, owner_id)
             if created is None:
                 # 失败的创建同样留痕（参照 task_rejected 风格）
-                self.hub.audit.log("device_create", actor=actor, ip=src_ip, target="-",
-                                   detail=("name=%s platform=%s reject_reason=duplicate" % (name, plat))[:1000],
-                                   result="reject")
+                audit("device_create", target="-",
+                      detail=("name=%s platform=%s reject_reason=duplicate" % (name, plat))[:1000],
+                      result="reject")
                 return json_resp(409, {"error": "该显示名已被使用"})
             device_id, key = created
-            self.hub.audit.log("device_create", actor=actor, ip=src_ip, target=device_id,
-                               detail="name=%s platform=%s" % (name, plat))
+            audit("device_create", target=device_id, target_owner_id=owner_id,
+                  detail="name=%s platform=%s" % (name, plat))
             return json_resp(200, {"device_id": device_id, "key": key})
         if path.startswith("/api/admin/devices/") and method == "POST":
             seg = path.split("/")
             if len(seg) < 5:
                 return json_resp(404, {"error": "not found"})
             device_id, op = seg[4], seg[-1]
+            device_owner = self.hub.device_owner_id(device_id)
             if op == "enabled":
                 enabled = bool(body.get("enabled"))
                 ok = self.hub.set_device_enabled(device_id, enabled, owner_id)
                 if ok:
-                    self.hub.audit.log("device_enable" if enabled else "device_disable",
-                                       actor=actor, ip=src_ip, target=device_id)
+                    audit("device_enable" if enabled else "device_disable",
+                          target=device_id, target_owner_id=device_owner)
                 return (json_resp(200, {"ok": True}) if ok
                         else json_resp(404, {"error": "device not found"}))
             if op == "key":
                 key = self.hub.reset_device_key(device_id, owner_id)
-                self.hub.audit.log("device_key_reset", actor=actor, ip=src_ip, target=device_id,
-                                   result="ok" if key else "fail")
+                audit("device_key_reset", target=device_id, target_owner_id=device_owner,
+                      result="ok" if key else "fail")
                 return (json_resp(200, {"key": key}) if key
                         else json_resp(404, {"error": "device not found"}))
             if op == "rename":
@@ -823,38 +855,40 @@ class HttpApi:
                     return json_resp(400, {"error": "显示名不能为空或过长"})
                 ok, old_name, reason = self.hub.rename_device(device_id, name, owner_id)
                 if reason == "duplicate":
-                    self.hub.audit.log("device_rename", actor=actor, ip=src_ip, target=device_id,
-                                       detail=("from=%s to=%s reason=duplicate" % (old_name, name))[:1000],
-                                       result="reject")
+                    audit("device_rename", target=device_id, target_owner_id=device_owner,
+                          detail=("from=%s to=%s reason=duplicate" % (old_name, name))[:1000],
+                          result="reject")
                     return json_resp(409, {"error": "该显示名已被使用"})
                 if not ok or reason == "not_found":
-                    self.hub.audit.log("device_rename", actor=actor, ip=src_ip, target=device_id,
-                                       detail=("from=%s to=%s" % (old_name, name))[:1000],
-                                       result="fail")
+                    audit("device_rename", target=device_id, target_owner_id=device_owner,
+                          detail=("from=%s to=%s" % (old_name, name))[:1000],
+                          result="fail")
                     return json_resp(404, {"error": "device not found"})
-                self.hub.audit.log("device_rename", actor=actor, ip=src_ip, target=device_id,
-                                   detail=("from=%s to=%s" % (old_name, name))[:1000],
-                                   result="ok")
+                audit("device_rename", target=device_id, target_owner_id=device_owner,
+                      detail=("from=%s to=%s" % (old_name, name))[:1000],
+                      result="ok")
                 return json_resp(200, {"ok": True, "display_name": name})
         if path.startswith("/api/admin/devices/") and method == "DELETE":
             device_id = path.split("/")[4]
+            device_owner = self.hub.device_owner_id(device_id)
             ok = self.hub.delete_device(device_id, owner_id)
-            self.hub.audit.log("device_delete", actor=actor, ip=src_ip, target=device_id,
-                               result="ok" if ok else "fail")
+            audit("device_delete", target=device_id, target_owner_id=device_owner,
+                  result="ok" if ok else "fail")
             return (json_resp(200, {"ok": True}) if ok
                     else json_resp(404, {"error": "device not found"}))
         if method == "POST" and path == "/api/tasks":
             device_id = str(body.get("device_id", ""))[:128]
+            device_owner = self.hub.device_owner_id(device_id)
             tool = str(body.get("tool", ""))
             arguments = body.get("arguments") or {}
             if tool not in self.TOOLS or not isinstance(arguments, dict):
-                self.hub.audit.log("task_rejected", actor=actor, ip=src_ip,
-                                   target=device_id, detail="tool=%s" % tool, result="reject")
+                audit("task_rejected", target=device_id, target_owner_id=device_owner,
+                      detail="tool=%s" % tool, result="reject")
                 return json_resp(400, {"error": "tool not in whitelist"})
             status, result = await self.hub.dispatch_task(device_id, tool, arguments, owner_id)
-            self.hub.audit.log("task_dispatch", actor=actor, ip=src_ip, target=device_id,
-                               detail="tool=%s" % tool,
-                               result="ok" if status == 200 else ("offline" if status == 409 else "fail"))
+            audit("task_dispatch", target=device_id, target_owner_id=device_owner,
+                  detail="tool=%s" % tool,
+                  result="ok" if status == 200 else ("offline" if status == 409 else "fail"))
             return json_resp(status, result)
         if method == "GET" and path.startswith("/api/tasks/"):
             task_id = quote(path.split("/")[3], safe="")
@@ -865,8 +899,11 @@ class HttpApi:
         # ===== 用户管理（仅 admin） =====
         is_user_api = (path == "/api/admin/users" or path.startswith("/api/admin/users/"))
         if is_user_api and not self._require_admin(user):
-            self.hub.audit.log("user_denied", actor=actor, ip=src_ip, target=path, result="fail")
+            audit("user_denied", target=path, result="fail")
             return json_resp(403, {"error": "仅管理员可管理用户"})
+        if is_user_api and method not in ("GET", "HEAD") and via != "session":
+            audit("user_denied", target=path, result="fail")
+            return json_resp(403, {"error": "请用管理台登录后管理用户"})
         if method == "GET" and path == "/api/admin/users":
             rows = US.list_users(self.db_path)
             for r in rows:
@@ -885,15 +922,15 @@ class HttpApi:
             except (ValueError, IndexError):
                 return json_resp(400, {"error": "invalid user id"})
             if uid != user["id"]:
-                self.hub.audit.log("user_token_view_denied", actor=actor, ip=src_ip,
-                                   target=str(uid), result="fail",
-                                   detail="非本人读取 token 被拒绝")
+                audit("user_token_view_denied",
+                      target=str(uid), result="fail",
+                      detail="非本人读取 token 被拒绝")
                 return json_resp(403, {"error": "只能查看自己的控制 Token"})
             target_user = US.get_by_id(self.db_path, uid)
             if not target_user:
                 return json_resp(404, {"error": "user not found"})
-            self.hub.audit.log("user_token_view", actor=actor, ip=src_ip,
-                               target=target_user["username"])
+            audit("user_token_view",
+                  target=target_user["username"])
             return json_resp(200, {"ok": True, "email": target_user["username"],
                                    "control_token": target_user["control_token"]})
         if method == "POST" and path == "/api/admin/users":
@@ -908,8 +945,8 @@ class HttpApi:
             new_user, err = US.create_user(self.db_path, email, password, role)
             if err:
                 return json_resp(400, {"ok": False, "error": err})
-            self.hub.audit.log("user_create", actor=actor, ip=src_ip,
-                               target=email, detail="role=%s" % role)
+            audit("user_create",
+                  target=email, detail="role=%s" % role)
             return json_resp(200, {"ok": True, "user": {
                 "id": new_user["id"], "email": email,
                 "role": new_user["role"], "control_token": new_user["control_token"],
@@ -927,24 +964,27 @@ class HttpApi:
             if not target_user:
                 return json_resp(404, {"error": "user not found"})
             if op == "password":
+                if uid == owner_id:
+                    return json_resp(403, {"error": "请通过 /api/change-password 验证当前密码后修改"})
                 new_pwd = str(body.get("new_password", ""))
                 strength = check_password_strength(new_pwd)
                 if strength:
                     return json_resp(400, {"ok": False, "error": strength})
                 US.set_password(self.db_path, uid, new_pwd)
-                self.hub.audit.log("user_password_set", actor=actor, ip=src_ip,
-                                   target=target_user["username"])
+                self.sessions.destroy_by_user(uid)
+                audit("user_password_set",
+                      target=target_user["username"])
                 return json_resp(200, {"ok": True})
             if op == "token":
                 # 重置 token：仅限本人。超管也不得重置其他人的凭证。
                 if uid != user["id"]:
-                    self.hub.audit.log("user_token_reset_denied", actor=actor, ip=src_ip,
-                                       target=str(uid), result="fail",
-                                       detail="非本人重置 token 被拒绝")
+                    audit("user_token_reset_denied",
+                          target=str(uid), result="fail",
+                          detail="非本人重置 token 被拒绝")
                     return json_resp(403, {"error": "只能重置自己的控制 Token"})
                 token = US.reset_token(self.db_path, uid)
-                self.hub.audit.log("user_token_reset", actor=actor, ip=src_ip,
-                                   target=target_user["username"])
+                audit("user_token_reset",
+                      target=target_user["username"])
                 return json_resp(200, {"ok": True, "control_token": token,
                                        "hint": "仅显示这一次"})
             if op == "enabled":
@@ -957,8 +997,9 @@ class HttpApi:
                         return json_resp(400, {"ok": False,
                                                "error": "不能禁用唯一的管理员账号"})
                 US.set_enabled(self.db_path, uid, enabled)
-                self.hub.audit.log("user_enable" if enabled else "user_disable",
-                                   actor=actor, ip=src_ip, target=target_user["username"])
+                if not enabled:
+                    self.sessions.destroy_by_user(uid)
+                audit("user_enable" if enabled else "user_disable", target=target_user["username"])
                 return json_resp(200, {"ok": True})
         if path.startswith("/api/admin/users/") and method == "DELETE":
             try:
@@ -966,8 +1007,10 @@ class HttpApi:
             except (ValueError, IndexError):
                 return json_resp(400, {"error": "invalid user id"})
             ok, err = US.delete_user(self.db_path, uid)
-            self.hub.audit.log("user_delete", actor=actor, ip=src_ip,
-                               target=str(uid), result="ok" if ok else "fail", detail=err)
+            if ok:
+                self.sessions.destroy_by_user(uid)
+            audit("user_delete",
+                  target=str(uid), result="ok" if ok else "fail", detail=err)
             return (json_resp(200, {"ok": True}) if ok
                     else json_resp(400, {"ok": False, "error": err}))
 
@@ -1023,8 +1066,8 @@ class HttpApi:
                 "locked_until": self.guard.remaining_lock(ip, email) or None,
             })
         self.guard.record_success(ip, email)
-        sid, _ = self.sessions.create(user["username"], ip)
-        self.hub.audit.log("login_success", actor=email, ip=ip)
+        sid, _ = self.sessions.create(user["username"], ip, user["id"])
+        self.hub.audit.log("login_success", actor=email, actor_id=user["id"], ip=ip)
         return json_resp(200, {"ok": True, "email": email, "username": user["username"],
                                "role": user["role"]}, {
             "Set-Cookie": cookie_header("session", sid, self.secure_cookie),
@@ -1107,8 +1150,9 @@ class HttpApi:
             status = 429 if ("频繁" in err or "过多" in err) else 400
             return json_resp(status, {"ok": False, "error": err})
 
-        n = self.sessions.destroy_by_user(username)
-        self.hub.audit.log("password_reset_ok", actor=email, ip=ip,
+        user = US.get_by_username(self.db_path, username)
+        n = self.sessions.destroy_by_user(user["id"]) if user else 0
+        self.hub.audit.log("password_reset_ok", actor=email, actor_id=user["id"] if user else 0, ip=ip,
                            detail="sessions_destroyed=%d" % n, result="ok")
         return json_resp(200, {
             "ok": True,
@@ -1121,11 +1165,7 @@ class HttpApi:
 # 启动
 # --------------------------------------------------------------------------
 async def serve(args) -> None:
-    # 旧 settings 单管理员 → users 表（幂等）；首次生成随机口令只打印一次
-    generated = ensure_admin(args.db, args.admin_user, args.admin_pass)
-    if generated:
-        print("ADMIN_USER=" + args.admin_user, flush=True)
-        print("ADMIN_PASSWORD=" + generated + "  (仅此一次，请保存)", flush=True)
+    ensure_admin(args.db, args.admin_user, args.admin_pass)
     US.init_schema(args.db)
     US.migrate_legacy_admin(args.db, args.control_token)
     # 邮箱即账号：把唯一的超管账号迁成指定邮箱（幂等，按角色找，不依赖旧用户名）
@@ -1139,14 +1179,15 @@ async def serve(args) -> None:
         len(admins), ",".join(u["username"] for u in admins if u["role"] == "admin")), flush=True)
 
     hub = Hub(args.db, args.control_token)
-    api = HttpApi(hub, args.db, args.control_token, secure_cookie=args.cookie_secure)
+    api = HttpApi(hub, args.db, args.control_token, secure_cookie=args.cookie_secure,
+                  trusted_proxies=getattr(args, "trusted_proxy", None) or DEFAULT_TRUSTED_PROXIES)
 
     async with ws_serve(hub.device_handler, args.host, args.ws_port):
         http_server = await asyncio.start_server(api.handle, args.host, args.http_port)
         scheme = "wss" if args.cookie_secure else "ws"
         print("WS   %s://%s:%d" % (scheme, args.host, args.ws_port), flush=True)
         print("WEB  http://%s:%d/login.html" % (args.host, args.http_port), flush=True)
-        print("CONTROL_TOKEN=" + args.control_token, flush=True)
+        print("管理员口令和控制令牌请通过安全渠道交付。", flush=True)
         async with http_server:
             await asyncio.Future()
 
@@ -1162,6 +1203,8 @@ def main() -> None:
                     help="超管登录邮箱；启动时把 --admin-user 账号迁成此邮箱（幂等）")
     ap.add_argument("--admin-pass", default=os.environ.get("ADMIN_PASSWORD"))
     ap.add_argument("--control-token", default=os.environ.get("CONTROL_TOKEN") or secrets.token_urlsafe(24))
+    ap.add_argument("--trusted-proxy", action="append", type=ipaddress.ip_address,
+                    metavar="IP", help="可信反向代理的直连 IP（可重复，覆盖默认的 127.0.0.1 和 ::1），须由该代理覆盖 X-Real-IP")
     ap.add_argument("--cookie-secure", action="store_true", help="HTTPS 反代后开启 Secure Cookie")
     ap.add_argument("--reset-admin-pass", metavar="NEWPASS", help="重置管理员口令后退出")
     args = ap.parse_args()

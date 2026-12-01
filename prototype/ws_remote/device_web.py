@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""设备端本地 Web 配置服务（免登录，仅绑定 127.0.0.1）。
+"""设备端本地 Web 配置服务（仅限服务属主，仅绑定 127.0.0.1）。
 
 安全口径：
   - 只监听回环地址，不对外暴露；公网不可达
-  - 免登录但防 CSRF：POST 必须带 X-Local-Config: 1 且 Origin 校验
+  - 由操作系统核对客户端连接属主，并防 CSRF：POST 必须带 X-Local-Config: 1 且 Origin 校验
     （跨站简单请求无法带自定义头，会触发预检并被拒绝）
   - 私钥在页面只回显掩码，完整值只在配置时写入，不通过 GET 下发
 
@@ -23,7 +23,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import socket
+import struct
 import os
 import subprocess
 import sys
@@ -31,6 +34,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from exec_server import private_directory, user_data_dir, windows_security, write_private_text
 from xml.sax.saxutils import escape as _xml_escape
 
 
@@ -42,7 +46,6 @@ def _resource_dir() -> Path:
 
 THIS_DIR = _resource_dir()
 UI_DIR = THIS_DIR / "ui"
-ALLOWED_ORIGINS = {"http://127.0.0.1", "http://localhost"}
 
 HTTP_REASON = {200: "OK", 400: "Bad Request", 403: "Forbidden",
                404: "Not Found", 413: "Payload Too Large", 500: "Internal Server Error"}
@@ -52,9 +55,59 @@ MAX_BODY = 128 * 1024
 def mask_key(key: str) -> str:
     if not key:
         return ""
-    if len(key) <= 8:
-        return "*" * len(key)
-    return key[:4] + "*" * (len(key) - 8) + key[-4:]
+    return "********"
+
+
+def same_user_connection(local, peer) -> bool:
+    """查询客户端一侧的已建立 TCP 四元组。内核信息缺失时拒绝请求。"""
+    if not local or not peer or local[0] != "127.0.0.1" or peer[0] != "127.0.0.1":
+        return False
+    server_port, client_port = int(local[1]), int(peer[1])
+    if sys.platform.startswith("linux"):
+        uid = os.geteuid()
+        # IPv6 双栈客户端也可连接 IPv4 回环服务。
+        v4 = socket.inet_aton(peer[0])
+        for table, packed in (("tcp", v4), ("tcp6", bytes(10) + b"\xff\xff" + v4)):
+            address = "".join(f"{word:08X}" for (word,) in struct.iter_unpack("=I", packed))
+            client = f"{address}:{client_port:04X}"
+            server = f"{address}:{server_port:04X}"
+            try:
+                with open("/proc/self/net/" + table, encoding="ascii") as rows:
+                    for row in rows:
+                        fields = row.split()
+                        if fields[1:4] == [client, server, "01"]:
+                            return int(fields[7]) == uid
+            except FileNotFoundError:
+                continue
+    elif sys.platform == "darwin":
+        endpoint = f"n127.0.0.1:{client_port}->127.0.0.1:{server_port}"
+        result = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-a", "-u", str(os.geteuid()), "-iTCP:" + str(server_port),
+             "-sTCP:ESTABLISHED", "-F", "un"], capture_output=True, timeout=5, check=False)
+        uid_line = b"u" + str(os.geteuid()).encode()
+        owner = False
+        for line in result.stdout.splitlines():
+            if line.startswith(b"p"):
+                owner = False
+            elif line.startswith(b"u"):
+                owner = line == uid_line
+            elif line == endpoint.encode() and owner:
+                return result.returncode == 0
+        return False
+    elif os.name == "nt":
+        # 仅查询本机 TCP 表和本机进程令牌。PID 已重用或进程已退出均不授权。
+        return windows_security("""
+            $ports=@{LocalPort=$env:TW_CLIENT_PORT; RemotePort=$env:TW_SERVER_PORT}
+            $row=@(Get-NetTCPConnection @ports -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1 -State Established)
+            if ($row.Count -ne 1) {exit 1}
+            $proc=Get-CimInstance Win32_Process -Filter ('ProcessId='+$row[0].OwningProcess)
+            if (!$proc -or $proc.CreationDate -gt $row[0].CreationTime) {exit 1}
+            $owner=Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid
+            if ($owner.ReturnValue -eq 0 -and
+                $owner.Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {'owner'}
+        """,
+            TW_CLIENT_PORT=str(client_port), TW_SERVER_PORT=str(server_port)) == "owner"
+    return False
 
 
 @dataclass
@@ -89,16 +142,11 @@ class DeviceWebApi:
         self.port = port
         self.collect_info = collect_info
 
-    @staticmethod
-    def _origin_ok(headers: dict) -> bool:
+    def _origin_ok(self, headers: dict) -> bool:
         origin = headers.get("origin", "")
         if not origin:
             return True  # 本机 curl/脚本无 Origin
-        parsed = urlparse(origin)
-        base = f"{parsed.scheme}://{parsed.hostname}"
-        if base in ALLOWED_ORIGINS and (parsed.port in (None, self_port())):
-            return True
-        return False
+        return origin in {f"http://127.0.0.1:{self.port}", f"http://localhost:{self.port}"}
 
     def _write(self, writer, status: int, body: bytes, ctype: str) -> None:
         head = (
@@ -130,8 +178,22 @@ class DeviceWebApi:
                 if b":" in h:
                     k, v = h.decode("utf-8", "replace").split(":", 1)
                     headers[k.strip().lower()] = v.strip()
+            if path.startswith("/api/local/"):
+                if headers.get("host", "").lower() not in (
+                        f"127.0.0.1:{self.port}", f"localhost:{self.port}"):
+                    self._json(writer, 403, {"error": "invalid local host"})
+                    return
+                try:
+                    owner = await asyncio.to_thread(same_user_connection,
+                                                    writer.get_extra_info("sockname"),
+                                                    writer.get_extra_info("peername"))
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    owner = False
+                if not owner:
+                    self._json(writer, 403, {"error": "仅设备服务的系统属主可访问本机配置"})
+                    return
             length = int(headers.get("content-length", "0") or 0)
-            if length > MAX_BODY:
+            if length < 0 or length > MAX_BODY:
                 self._write(writer, 413, b'{"error":"body too large"}', "application/json")
                 return
             body_bytes = await reader.readexactly(length) if length else b""
@@ -390,11 +452,16 @@ class DeviceWebApi:
             if k in body:
                 cfg[k] = str(body[k])[:256].strip()
         # key 为空表示保持原值（页面只拿到掩码，不可能回传完整 key）
-        if body.get("key"):
+        previous_url = self.state.config.get("server_url")
+        re_pair = (cfg.get("server_url", "") != (previous_url or "")
+                   and bool(previous_url or self.state.config.get("key")))
+        if re_pair:
+            cfg["key"] = ""
+        elif body.get("key"):
             cfg["key"] = str(body["key"])[:512].strip()
         allowlist = body.get("allowlist")
         if isinstance(allowlist, list):
-            cfg["allowlist"] = [str(x)[:64].strip() for x in allowlist if str(x).strip()][:64]
+            cfg["allowlist"] = [str(x).strip() for x in allowlist if str(x).strip()][:64]
         roots = body.get("allowed_roots")
         if isinstance(roots, list):
             cfg["allowed_roots"] = [str(x)[:512].strip() for x in roots if str(x).strip()][:32]
@@ -405,12 +472,12 @@ class DeviceWebApi:
         if not self.state.config_path:
             raise ValueError("config path not set")
         p = Path(self.state.config_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        private_directory(p.parent, managed=p.parent == user_data_dir())
+        write_private_text(p, json.dumps(cfg, ensure_ascii=False, indent=2))
         self.state.config = cfg
         self.state.generation += 1
-        self.state.status = "connecting" if cfg.get("server_url") else "unconfigured"
-        self.state.error = ""
+        self.state.status = "connecting" if self.state.public()["configured"] else "unconfigured"
+        self.state.error = "服务器地址已变更，请重新配对" if re_pair else ""
         self.state.last_change = time.time()
         # 关闭当前连接，让主循环用新配置重连
         conn = self.state.conn
@@ -420,19 +487,3 @@ class DeviceWebApi:
                 asyncio.create_task(conn.close(code=4004, reason="config changed"))
             except Exception:
                 pass
-
-
-def self_port() -> int:
-    """Origin 端口校验用；由启动时注入实际端口。"""
-    return _PORT.value
-
-
-class _Port:
-    value = 18770
-
-
-_PORT = _Port()
-
-
-def set_local_port(port: int) -> None:
-    _PORT.value = port

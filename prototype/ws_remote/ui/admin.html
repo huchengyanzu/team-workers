@@ -57,10 +57,6 @@
           <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="7.5" cy="10" r="1.2" fill="currentColor"/><path d="M11 10h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
           <span class="nav-text"><span class="nav-label">设备</span></span>
         </button>
-        <button class="nav-item hidden" id="nav-users" data-view="users">
-          <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="9" cy="8" r="3.2" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 19c0-3 2.5-5 5.5-5s5.5 2 5.5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M16 6.5a3 3 0 0 1 0 5.5M17 14c2.3.6 3.8 2.4 3.8 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
-          <span class="nav-text"><span class="nav-label">用户管理</span></span>
-        </button>
         <button class="nav-item" data-view="logs">
           <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 4h14M5 9h14M5 14h9M5 19h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="19" cy="17" r="2.5" stroke="currentColor" stroke-width="1.6"/></svg></span>
           <span class="nav-text"><span class="nav-label">日志</span></span>
@@ -221,26 +217,6 @@
                 <button class="btn btn-ghost btn-sm" id="page-goto-btn">跳转</button>
               </div>
             </div>
-          </div>
-        </section>
-
-        <!-- ============ 视图 4：用户管理（管理员） ============ -->
-        <section id="view-users" class="view hidden">
-          <div class="card">
-            <div class="card-head">
-              <h2 class="card-title">用户列表</h2>
-              <button class="btn btn-primary" id="btn-user-create" type="button">+ 新建用户</button>
-            </div>
-            <div class="inline-error hidden" id="users-error" role="alert">
-              <span id="users-error-text"></span>
-              <button class="btn btn-ghost btn-sm" id="users-retry" type="button">重试</button>
-            </div>
-            <div class="table-wrap"><table class="table">
-              <thead><tr>
-                <th>邮箱</th><th>角色</th><th>状态</th><th>控制 Token</th><th>创建时间</th><th class="nowrap">操作</th>
-              </tr></thead>
-              <tbody id="users-body"></tbody>
-            </table></div>
           </div>
         </section>
 
@@ -504,6 +480,36 @@
     var currentUserId = null;  // 当前登录用户 id；token 的查看/重置仅允许本人
 
     var currentUsers = [];
+    function mountUserManagement() {
+      if (currentRole !== 'admin' || $('view-users')) return;
+      var nav = el('button', { cls: 'nav-item', attrs: { id: 'nav-users', 'data-view': 'users', type: 'button' } }, [
+        el('span', { cls: 'nav-text' }, [el('span', { cls: 'nav-label', text: '用户管理' })])
+      ]);
+      nav.insertAdjacentHTML('afterbegin', '<span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="9" cy="8" r="3.2" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 19c0-3 2.5-5 5.5-5s5.5 2 5.5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M16 6.5a3 3 0 0 1 0 5.5M17 14c2.3.6 3.8 2.4 3.8 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>');
+      var logs = document.querySelector('.nav-item[data-view="logs"]');
+      logs.before(nav);
+      var headings = ['邮箱', '角色', '状态', '控制 Token', '创建时间', '操作'];
+      var panel = el('section', { cls: 'view hidden', attrs: { id: 'view-users' } }, [
+        el('div', { cls: 'card' }, [
+          el('div', { cls: 'card-head' }, [
+            el('h2', { cls: 'card-title', text: '用户列表' }),
+            el('button', { cls: 'btn btn-primary', text: '+ 新建用户', attrs: { type: 'button', id: 'btn-user-create' },
+              on: { click: openUserCreateModal } })
+          ]),
+          el('div', { cls: 'inline-error hidden', attrs: { id: 'users-error', role: 'alert' } }, [
+            el('span', { attrs: { id: 'users-error-text' } }),
+            el('button', { cls: 'btn btn-ghost btn-sm', text: '重试', attrs: { type: 'button', id: 'users-retry' },
+              on: { click: loadUsers } })
+          ]),
+          el('div', { cls: 'table-wrap' }, [el('table', { cls: 'table' }, [
+            el('thead', {}, [el('tr', {}, headings.map(function (h) { return el('th', { text: h }); }))]),
+            el('tbody', { attrs: { id: 'users-body' } })
+          ])])
+        ])
+      ]);
+      $('view-downloads').before(panel);
+    }
+
     async function loadUsers() {
       var tbody = $('users-body'); if (!tbody) return;
       tbody.setAttribute('aria-busy', 'true');
@@ -1124,6 +1130,7 @@
       else if (name === 'downloads') renderDownloads();
     }
     function switchView(name) {
+      if (name === 'users' && currentRole !== 'admin') return;
       currentView = name;
       document.querySelectorAll('.nav-item').forEach(function (b) {
         var active = b.getAttribute('data-view') === name;
@@ -1131,7 +1138,7 @@
         if (active) b.setAttribute('aria-current', 'page');
         else b.removeAttribute('aria-current');
       });
-      ['overview', 'devices', 'logs', 'users', 'downloads'].forEach(function (v) { $('view-' + v).classList.toggle('hidden', v !== name); });
+      document.querySelectorAll('section.view').forEach(function (v) { v.classList.toggle('hidden', v.id !== 'view-' + name); });
       $('bar-title').textContent = TITLES[name] || '';
       if (!loaded[name]) { loaded[name] = true; loadView(name); }
     }
@@ -1154,9 +1161,7 @@
         if (scopeHintOverview) scopeHintOverview.textContent = scopeText;
         var scopeHintLogs = $('log-scope-hint');
         if (scopeHintLogs) scopeHintLogs.textContent = scopeText;
-        // 用户管理入口仅超管可见：超管主动显示，其余一律隐藏
-        if (currentRole === 'admin') $('nav-users').classList.remove('hidden');
-        else $('nav-users').classList.add('hidden');
+        if (currentRole === 'admin') mountUserManagement();
       } catch (e) { location.replace(url('/login.html')); return; }
 
       // 日期默认今天（精确到天）；清空输入框则查当前整月
@@ -1175,14 +1180,12 @@
       });
       $('goto-logs').addEventListener('click', function () { switchView('logs'); });
       $('btn-create').addEventListener('click', openCreateModal);
-      $('btn-user-create').addEventListener('click', openUserCreateModal);
       $('btn-change-pwd').addEventListener('click', openChangePwdModal);
       $('device-search').addEventListener('input', renderDevices);
       $('device-status-filter').addEventListener('change', renderDevices);
       $('device-clear-filters').addEventListener('click', clearDeviceFilters);
       $('device-retry').addEventListener('click', loadDevices);
       $('overview-retry').addEventListener('click', loadOverview);
-      $('users-retry').addEventListener('click', loadUsers);
       $('logs-retry').addEventListener('click', function () { loadLogs(false); });
       $('btn-search').addEventListener('click', function () { logPage = 1; loadLogs(false); });
       $('page-prev').addEventListener('click', function () { if (logPage > 1) { logPage--; loadLogs(); } });

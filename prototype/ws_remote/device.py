@@ -27,6 +27,7 @@ import webbrowser
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -41,8 +42,9 @@ THIS_DIR = Path(_MEIPASS) if _MEIPASS else Path(__file__).resolve().parent
 PROTOTYPE_DIR = THIS_DIR if _MEIPASS else THIS_DIR.parent
 if str(PROTOTYPE_DIR) not in sys.path:
     sys.path.insert(0, str(PROTOTYPE_DIR))
-from exec_server import Executor, McpServer  # noqa: E402
-from device_web import DeviceState, DeviceWebApi, set_local_port  # noqa: E402
+from exec_server import (Executor, McpServer, check_parent_directories, private_directory, private_path,
+                         user_data_dir, windows_trusted_path, write_private_text)  # noqa: E402
+from device_web import DeviceState, DeviceWebApi  # noqa: E402
 from file_tools import FileTools  # noqa: E402
 from docker_policy import DockerPolicy  # noqa: E402
 
@@ -66,10 +68,7 @@ def collect_info() -> dict:
 
 
 def build_server(allowlist: list[str] | None):
-    kwargs = {}
-    if allowlist:
-        kwargs["allowlist"] = allowlist
-    executor = Executor(**kwargs)
+    executor = Executor(allowlist=allowlist)
     return McpServer(executor)
 
 
@@ -86,7 +85,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                 return
             continue
         gen_at_start = state.generation
-        server = build_server(cfg.get("allowlist"))
+        server = await asyncio.to_thread(build_server, cfg.get("allowlist"))
         files = FileTools(cfg.get("allowed_roots") or [], virtual_root=cfg.get("host_root"))
         policy_mode = cfg.get("policy_mode") or "off"
         # 默认 off：完全不实例化策略，三端行为与引入本特性前逐字节一致
@@ -111,6 +110,8 @@ async def run(state: DeviceState, once: bool = False) -> None:
             async with ws_connect(cfg["server_url"], open_timeout=10,
                                   ping_interval=20, ping_timeout=20,
                                   proxy=None) as ws:
+                if state.generation != gen_at_start:
+                    continue
                 state.conn = ws
                 await ws.send(json.dumps({
                     "type": "auth", "device_id": cfg["device_id"], "key": cfg["key"],
@@ -290,29 +291,36 @@ _CONFIG_NAMES = ("device.json", "team-workers-device.json")
 
 
 def resolve_default_config(exe_path: str, app_mode: bool, cwd: Path | None = None) -> str:
-    """算出默认配置文件绝对路径（无 --config 参数时使用）。
+    """新配置使用稳定的用户私有目录；已有安装的启动迁移由 load_config 处理。"""
+    return str(user_data_dir() / "device.json")
 
-    app_mode(macOS .app)：固定写用户目录，与旧行为一致。
-    其它平台：固定在 exe 所在目录（绝对路径）。旧值是相对路径 "device.json"，
-    随启动时工作目录(CWD)变化——双击 exe / 不同快捷方式 / 自启项 CWD 不同，
-    就会读到不同（或空）的配置，表现为"重启后配置丢了"、配置页全空、设备离线。
 
-    查找顺序（找到第一个已存在的即用它，返回绝对路径）：
-      1. exe 目录下的 device.json / team-workers-device.json
-      2. CWD 下的同名文件（向后兼容老版本在 CWD 读写配置的行为）
-      3. 都没有 → 返回 exe 目录/device.json，新配置将写到这里
-    """
-    if app_mode:
-        return str(Path.home() / "Library" / "Application Support" /
-                   "team-workers" / "device.json")
-    exe_dir = Path(exe_path).resolve().parent
-    cwd = cwd if cwd is not None else Path.cwd()
-    for base in (exe_dir, cwd):
+def load_config(path: Path, legacy_dirs=()) -> dict:
+    private_directory(path.parent, managed=path.parent == user_data_dir())
+    if path.exists() or path.is_symlink():
+        private_path(path)
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    for base in legacy_dirs:
         for name in _CONFIG_NAMES:
-            candidate = base / name
-            if candidate.is_file():
-                return str(candidate.resolve())
-    return str(exe_dir / "device.json")  # 都不存在：新配置写到 exe 旁边（标准名）
+            old = base / name
+            if not old.is_file():
+                continue
+            # 旧路径可能位于共享目录。只迁移可验证的属主文件，不从共享可写目录导入配置。
+            try:
+                if os.name != "nt":
+                    check_parent_directories(old)
+                    if old.lstat().st_mode & 0o022:
+                        raise PermissionError(f"旧配置可被其他用户写入，请重新配对: {old}")
+                else:
+                    windows_trusted_path(old, file=True)
+                private_path(old)
+            except (PermissionError, subprocess.SubprocessError):
+                print(f"[device] 无法验证旧配置的属主或权限，跳过迁移，请重新配对: {old}", file=sys.stderr)
+                continue
+            cfg = json.loads(old.read_text(encoding="utf-8-sig"))
+            write_private_text(path, json.dumps(cfg, ensure_ascii=False, indent=2))
+            return cfg
+    return {}
 
 
 def main() -> None:
@@ -324,7 +332,7 @@ def main() -> None:
     default_config = resolve_default_config(_exe, app_mode)
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default=default_config, help="设备配置文件路径")
+    ap.add_argument("--config", default=None, help="设备配置文件路径")
     ap.add_argument("--once", action="store_true", help="只连接一次，断开即退出（测试用）")
     ap.add_argument("--web-port", type=int, default=0,
                     help="本地配置页端口；0=自动选 18770（被占用则 18771…），-1=禁用")
@@ -345,9 +353,10 @@ def main() -> None:
                        "http_proxy", "https_proxy", "all_proxy"):
         os.environ.pop(_proxy_var, None)
 
-    cfg_path = Path(args.config)
+    cfg_path = Path(args.config or default_config).absolute()
     # utf-8-sig 容忍 Windows 记事本/PowerShell 保存的 BOM（否则 json.loads 报 Unexpected UTF-8 BOM）
-    config = json.loads(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.is_file() else {}
+    legacy = () if args.config or app_mode else (Path(_exe).parent, Path.cwd())
+    config = load_config(cfg_path, legacy)
     state = DeviceState(config=config, config_path=str(cfg_path),
                         last_change=time.time() if config else 0.0)
     web = None
@@ -366,14 +375,13 @@ def main() -> None:
                     continue
                 finally:
                     s.close()
-        set_local_port(web_port)
         web = DeviceWebApi(state, web_port, collect_info)
     try:
         async def _main():
             server = None
             if web:
                 server = await asyncio.start_server(web.handle, "127.0.0.1", web_port)
-                print("[device] 本地配置页 http://127.0.0.1:%d/ （仅回环，免登录）" % web_port,
+                print("[device] 本地配置页 http://127.0.0.1:%d/ （仅当前系统用户）" % web_port,
                       flush=True)
                 if args.open_browser:
                     # 服务已监听，异步打开默认浏览器，避免阻塞主循环/Dock 卡在启动态

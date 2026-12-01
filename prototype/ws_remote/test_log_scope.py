@@ -33,15 +33,23 @@ class TestLogScope(unittest.TestCase):
         self.bob_dev, self.bob_key = self.hub.create_device("bob-win", "win", self.bob["id"])
 
         a = self.hub.audit
-        a.log("login_success", actor="alice@x.com", ip="1.1.1.1")
-        a.log("login_success", actor="bob@x.com", ip="2.2.2.2")
-        a.log("device_online", actor=self.alice_dev, ip="-", target=self.alice_dev)
-        a.log("device_online", actor=self.bob_dev, ip="-", target=self.bob_dev)
-        # 管理员下发到两人设备：按 target 归属，alice 只能看到发往自己设备的那条
-        a.log("task_dispatch", actor="admin@x.com", ip="3.3.3.3", target=self.alice_dev)
-        a.log("task_dispatch", actor="admin@x.com", ip="3.3.3.3", target=self.bob_dev)
+        # 新口径：归属由 actor_id / target_owner_id（不可复用的 users.id）决定，
+        # actor 字符串只用于展示，不再作为可见性依据。
+        aid, bid, admin_id = self.alice["id"], self.bob["id"], self.admin["id"]
+        a.log("login_success", actor="alice@x.com", ip="1.1.1.1", actor_id=aid)
+        a.log("login_success", actor="bob@x.com", ip="2.2.2.2", actor_id=bid)
+        a.log("device_online", actor=self.alice_dev, ip="-", target=self.alice_dev,
+              actor_id=aid, target_owner_id=aid)
+        a.log("device_online", actor=self.bob_dev, ip="-", target=self.bob_dev,
+              actor_id=bid, target_owner_id=bid)
+        # 管理员下发到两人设备：按 target_owner_id 归属，alice 只能看到发往自己设备的那条
+        a.log("task_dispatch", actor="admin@x.com", ip="3.3.3.3", target=self.alice_dev,
+              actor_id=admin_id, target_owner_id=aid)
+        a.log("task_dispatch", actor="admin@x.com", ip="3.3.3.3", target=self.bob_dev,
+              actor_id=admin_id, target_owner_id=bid)
         # 纯管理员操作，普通用户都不该看到
-        a.log("user_create", actor="admin@x.com", ip="3.3.3.3", target="carol@x.com")
+        a.log("user_create", actor="admin@x.com", ip="3.3.3.3", target="carol@x.com",
+              actor_id=admin_id)
 
         self.api = HttpApi(self.hub, self.db, "ctrl-token")
         self.alice_scope = self.api._log_scope(self.alice)
@@ -58,12 +66,7 @@ class TestLogScope(unittest.TestCase):
     def test_scope_admin_none_user_own_email_and_devices(self):
         self.assertIsNone(self.api._log_scope(self.admin))
         scope = self.alice_scope
-        self.assertIn("alice@x.com", scope["actors"])
-        self.assertIn(self.alice_dev, scope["actors"])
-        self.assertIn(self.alice_dev, scope["targets"])
-        self.assertNotIn("bob@x.com", scope["actors"])
-        self.assertNotIn(self.bob_dev, scope["actors"])
-        self.assertNotIn(self.bob_dev, scope["targets"])
+        self.assertEqual(scope, {"user_id": self.alice["id"]})
 
     # ---------- 存储层过滤 ----------
     def test_query_scope_filters_actor_target_and_total(self):

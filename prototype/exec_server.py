@@ -7,7 +7,7 @@ Task #8 交付 stdio 最小原型；Task #12 在其上增加 HTTP 传输与鉴�
 
 边界（Task #19 后）：HTTP 默认只绑 127.0.0.1；只有显式设 EXEC_BIND_HOST 才允许绑
 具体局域网地址，且此时必须配 token 否则拒绝启动；0.0.0.0/:: 宽监听一律拒绝；
-job 输出只写系统临时目录；不访问 ~/.ssh；不装任何第三方包。
+job 输出只写用户私有目录；不访问 ~/.ssh；不装任何第三方包。
 Windows 兼容仅做了静态修复与本机模拟测试，真机未验（见 README「Windows 上还要验什么」）。
 
 stdin/stdout 启动（stdio 模式）：python3 prototype/exec_server.py
@@ -15,11 +15,15 @@ HTTP 启动（需要 token，默认绑 127.0.0.1）：
     EXEC_TOKEN='<随机串>' EXEC_HTTP_PORT=8100 python3 prototype/exec_server.py --http
 HTTP 绑局域网（必须带 token，否则退出码 2 拒绝启动）：
     EXEC_TOKEN='<随机串>' EXEC_BIND_HOST=192.168.1.10 python3 prototype/exec_server.py --http
+共享实例：EXEC_CALLER_TOKENS 为 JSON 对象（用户名映射到各自的私有令牌），每个请求除
+Bearer 外还须带 X-Exec-Caller-Token；未设置时沿用单用户独占模式。
 单测：python3 -m unittest discover -s prototype/tests -v
 """
 
 from __future__ import annotations
 
+from pathlib import Path
+import stat
 import hmac
 import json
 import locale
@@ -44,15 +48,6 @@ WINDOWS_DEFAULT_ALLOWLIST = (
     "cmd", "powershell", "whoami", "hostname", "ipconfig", "tasklist", "taskkill", "where",
     "python", "python3", "py", "pip", "pip3", "git", "node", "npm", "npx",
 )
-# POSIX-only 命令：在 Windows 上不是独立可执行文件（echo/ls/cat 是 cmd 内建，其余不存在），
-# 设备端配置若残留这些（如 UI「全选」写入的 POSIX 列表），Popen(shell=False) 会 FileNotFoundError。
-# Windows 归一化时剔除它们，并兜底补上一条真实 shell，避免 exec 形同虚设。
-POSIX_ONLY_COMMANDS = frozenset({
-    "echo", "sleep", "ls", "pwd", "cat", "false", "true", "uname", "uptime", "date",
-    "mkdir", "rm", "rmdir", "cp", "mv", "chmod", "chown", "head", "tail", "grep",
-    "sed", "awk", "which", "touch", "kill", "ps", "df", "du", "sh", "bash",
-})
-WINDOWS_SHELL_COMMANDS = ("cmd", "powershell")
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_MAX_OUTPUT_BYTES = 8192
 JOB_POLL_INTERVAL_SECONDS = 0.05
@@ -67,9 +62,157 @@ DEFAULT_MAX_CONCURRENCY = 4
 DEFAULT_RATE_MAX = 30
 DEFAULT_RATE_WINDOW_SECONDS = 10.0
 
-# Windows 上 tempfile.gettempdir() 返回 %TEMP%（通常是 C:\Users\<user>\AppData\Local\Temp），
-# os.path.join 会拼出反斜杠路径；POSIX 下是 /tmp 或 /var/folders/...。两者都可写、都不在用户文档目录。
-JOB_ROOT = os.path.join(tempfile.gettempdir(), "exec-server-prototype-jobs")
+
+def user_data_dir() -> Path:
+    if os.name == "nt":
+        return Path.home() / "AppData" / "Local" / "team-workers"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "team-workers"
+    return Path.home() / ".local" / "share" / "team-workers"
+
+
+JOB_ROOT = str(user_data_dir() / "jobs")
+
+
+def windows_security(script: str, **values: str) -> str:
+    """固定系统程序与脚本，参数按数据传递。出错由调用方拒绝操作。"""
+    ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run([str(ps), "-NoProfile", "-NonInteractive", "-Command",
+                             "$ErrorActionPreference='Stop'; " + script],
+                            env={**os.environ, **values}, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=10, check=True)
+    return result.stdout.decode("ascii").strip()
+
+
+def private_path(path: Path, *, directory=False, restrict=True):
+    """验证属主及文件类型；仅对应用管理的路径收紧权限。"""
+    st = path.lstat()
+    valid = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+    if not valid or getattr(st, "st_file_attributes", 0) & 0x400:
+        raise PermissionError(f"需要普通属主路径: {path}")
+    if os.name == "nt":
+        windows_security("""
+            $p=$env:TW_PRIVATE_PATH
+            $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+            $acl=Get-Acl -LiteralPath $p
+            if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid) {throw 'owner'}
+            if ($env:TW_RESTRICT -eq '1') {
+                $flags=if ($env:TW_DIRECTORY -eq '1') {'OICI'} else {''}
+                $acl.SetSecurityDescriptorSddlForm("D:P(A;$flags;FA;;;$sid)",
+                    [Security.AccessControl.AccessControlSections]::Access)
+                Set-Acl -LiteralPath $p -AclObject $acl
+            }
+            $acl=Get-Acl -LiteralPath $p
+            foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+                if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference -ne $sid) {throw 'acl'}
+            }
+        """, TW_PRIVATE_PATH=str(path.absolute()), TW_DIRECTORY=str(int(directory)),
+                         TW_RESTRICT=str(int(restrict)))
+    else:
+        if st.st_uid != os.geteuid():
+            raise PermissionError(f"路径属主不符: {path}")
+        if restrict:
+            if sys.platform == "darwin":
+                subprocess.run(["/bin/chmod", "-N", str(path.absolute())], check=True)
+            path.chmod(0o700 if directory else 0o600)
+        elif st.st_mode & 0o077:
+            raise PermissionError(f"请指定仅属主可访问的目录: {path}")
+
+
+def windows_trusted_path(path: Path, *, file=False):
+    """拒绝普通第三方可改写的文件或可替换子项的祖先目录，包括重解析点。"""
+    windows_security("""
+        $trusted=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+            'S-1-5-18','S-1-5-32-544',
+            'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+        $p=[IO.Path]::GetFullPath($env:TW_CHECK_PATH)
+        $leaf=$true
+        while ($p) {
+            if (Test-Path -LiteralPath $p) {
+                $item=Get-Item -Force -LiteralPath $p
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'reparse'}
+                $acl=Get-Acl -LiteralPath $p
+                if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {throw 'owner'}
+                $mask=[Security.AccessControl.FileSystemRights]'Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership,WriteAttributes'
+                if ($leaf -and $env:TW_CHECK_FILE -eq '1') {
+                    $mask=$mask -bor [Security.AccessControl.FileSystemRights]::Write
+                }
+                foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+                    if ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) {continue}
+                    if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $trusted -and
+                        ($ace.FileSystemRights -band $mask)) {throw 'writable'}
+                }
+            }
+            $leaf=$false
+            $parent=[IO.Directory]::GetParent($p)
+            if (!$parent) {break}
+            $p=$parent.FullName
+        }
+    """, TW_CHECK_PATH=str(path.absolute()), TW_CHECK_FILE=str(int(file)))
+
+
+def check_parent_directories(path: Path):
+    if os.name == "nt":
+        windows_trusted_path(path.absolute().parent)
+    else:
+        # 共享可写父目录允许替换子目录；系统临时目录的 sticky bit 保护属主。
+        base = path.absolute().parent
+        resolved = base.resolve()
+        for parent in dict.fromkeys((base, *base.parents, resolved, *resolved.parents)):
+            if parent.exists():
+                link = parent.lstat()
+                info = parent.stat()
+                trusted = (0, os.geteuid())
+                if (link.st_uid not in trusted or info.st_uid not in trusted
+                        or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
+                    raise PermissionError(f"不可信的父目录: {parent}")
+
+
+def private_directory(path: Path, *, managed=True):
+    check_parent_directories(path)
+    try:
+        path.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        private_path(path, directory=True, restrict=managed)
+    else:
+        private_path(path, directory=True)
+
+
+def write_private_text(path: Path, text: str):
+    """临时文件先设私有权限，再写正文并原子替换。调用方负责保护父目录。"""
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            private_path(Path(name))
+            out.write(text)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def new_output_directory(name: str) -> Path:
+    root = Path(JOB_ROOT)
+    private_directory(root)
+    directory = root / name
+    directory.mkdir(mode=0o700)
+    try:
+        private_path(directory, directory=True)
+    except BaseException:
+        directory.rmdir()
+        raise
+    return directory
+
+
+def private_output(path: str):
+    # 新的私有作业目录在 Windows 继承仅当前 SID 的 DACL。
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        if os.name == "nt":
+            private_path(Path(path))
+        return os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def truncate_text(text: str, limit: int) -> tuple[str, bool]:
@@ -88,34 +231,75 @@ def default_allowlist(platform: str | None = None) -> tuple[str, ...]:
 
 
 def parse_allowlist(raw: str | None, platform: str | None = None) -> set[str]:
-    if not raw:
+    if raw is None:
         return set(default_allowlist(platform))
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
 def normalize_allowlist(allowlist, *, windows_mode: bool) -> set[str]:
-    """按运行平台归一化白名单，修掉「Windows 设备端配了 POSIX 命令导致 exec 全废」的问题。
+    values = default_allowlist("nt" if windows_mode else "posix") if allowlist is None else allowlist
+    return {str(v).strip().lower() if windows_mode else str(v).strip()
+            for v in values if str(v).strip()}
 
-    规则：
-      1. POSIX 平台：原样返回（大小写不敏感地去重），保持既有行为。
-      2. Windows 平台：剔除 POSIX-only 伪命令（echo/ls/cat/... 在 Windows 不是独立 exe）；
-         保留其余自定义命令（大小写归一到小写便于比对）；
-         若归一化后一条可用的都没有，回退到 WINDOWS_DEFAULT_ALLOWLIST；
-         最后强制保证至少有一条真实 shell（cmd/powershell），否则 exec 无法用于写代码/调试。
 
-    allowlist 为空时按平台默认值。返回的是新集合，不改入参。
-    """
-    raw = [str(x).strip() for x in (allowlist or []) if str(x).strip()]
-    if not windows_mode:
-        # POSIX 平台保持原样（含大小写），与修复前行为完全一致
-        return set(raw) or set(DEFAULT_ALLOWLIST)
-    items = {x.lower() for x in raw}  # Windows 命令名大小写不敏感，归一便于比对
-    cleaned = {x for x in items if x not in POSIX_ONLY_COMMANDS}
-    if not cleaned:
-        cleaned = {x.lower() for x in WINDOWS_DEFAULT_ALLOWLIST}
-    if not any(x in WINDOWS_SHELL_COMMANDS for x in cleaned):
-        cleaned.add("cmd")
-    return cleaned
+def bind_executables(entries):
+    """在启动时绑定路径。优先系统目录，仅接受服务 PATH 中受信的绝对目录。"""
+    if os.name == "nt":
+        system = Path(os.environ["SystemRoot"]) / "System32"
+        search = [system, system / "WindowsPowerShell/v1.0"]
+    else:
+        search = [Path(p) for p in os.defpath.split(os.pathsep)]
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        if directory.is_absolute() and directory != Path.cwd() and directory not in search:
+            search.append(directory)
+    bound = {}
+    aliases = {}
+    for entry in sorted(entries):
+        path = Path(entry)
+        if path.is_absolute():
+            candidates = [path]
+        elif path.name == entry and entry not in (".", ".."):
+            name = entry + ".exe" if os.name == "nt" and not path.suffix else entry
+            candidates = [base / name for base in search]
+        else:
+            continue
+        for candidate in candidates:
+            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                continue
+            resolved = candidate.resolve()
+            if os.name == "nt" and resolved.suffix.lower() not in (".exe", ".com"):
+                continue
+            if os.name == "nt":
+                try:
+                    windows_trusted_path(candidate, file=True)
+                except (OSError, subprocess.SubprocessError):
+                    continue
+            else:
+                try:
+                    check_parent_directories(candidate)
+                    check_parent_directories(resolved)
+                except PermissionError:
+                    continue
+                info = resolved.stat()
+                trusted = (0, os.geteuid())
+                if (candidate.lstat().st_uid not in trusted or info.st_uid not in trusted
+                        or candidate.parent.stat().st_mode & 0o022 or resolved.parent.stat().st_mode & 0o022
+                        or info.st_mode & 0o022):
+                    continue
+            key = os.path.normcase(str(resolved))
+            bound[key] = str(resolved)
+            bound[os.path.normcase(str(candidate))] = str(resolved)
+            names = {candidate.name}
+            if os.name == "nt":
+                names.add(candidate.stem)
+            for name in names:
+                aliases.setdefault(os.path.normcase(name), set()).add(str(resolved))
+            break
+    for name, paths in aliases.items():
+        if len(paths) == 1:
+            bound[name] = next(iter(paths))
+    return bound
 
 
 def basename_any(path: str) -> str:
@@ -200,11 +384,10 @@ class Executor:
             windows_mode = forced.strip().lower() in ("1", "true", "yes")
         self.windows_mode = (os.name == "nt") if windows_mode is None else windows_mode
         platform_name = "nt" if self.windows_mode else "posix"
-        raw_allowlist = (set(allowlist) if allowlist
+        raw_allowlist = (set(allowlist) if allowlist is not None
                          else parse_allowlist(os.environ.get("EXEC_ALLOWLIST"), platform=platform_name))
-        # 关键修复：设备端 device.json 里残留的 POSIX-only 白名单在 Windows 上全部不可执行，
-        # 归一化后剔除无效命令并保证有 shell，避免 exec 彻底不可用。POSIX 平台行为不变。
         self.allowlist = normalize_allowlist(raw_allowlist, windows_mode=self.windows_mode)
+        self._executables = bind_executables(self.allowlist)
         self.output_fallback_encoding = (
             os.environ.get("EXEC_OUTPUT_FALLBACK_ENCODING") or locale.getpreferredencoding(False)
         )
@@ -234,12 +417,13 @@ class Executor:
         argv = split_command(command, windows=self.windows_mode)
         if not argv:
             raise ValueError("command 不能为空")
-        base = basename_any(argv[0])
-        if base not in self.allowlist:
+        base = argv[0]
+        approved = self._executables.get(os.path.normcase(base))
+        if approved is None:
             raise ValueError(
                 "命令不在白名单：%s（当前白名单：%s）" % (base, ",".join(sorted(self.allowlist)))
             )
-        return argv
+        return [approved, *argv[1:]]
 
     def _spawn_kwargs(self) -> dict:
         """Popen 的平台参数。
@@ -248,10 +432,12 @@ class Executor:
         Windows 没有进程组/setsid，start_new_session 会被忽略，改用 CREATE_NEW_PROCESS_GROUP，
         终止时再配合 taskkill /T 杀整棵进程树。CREATE_NEW_PROCESS_GROUP 只在 Windows 存在，用 getattr 保护。
         """
+        env = {key: value for key, value in os.environ.items()
+               if key.upper() not in {"EXEC_TOKEN", "EXEC_TOKEN_FILE", "EXEC_CALLER_TOKENS"}}
         if self.windows_mode:
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            return {"creationflags": flags} if flags else {}
-        return {"start_new_session": True}
+            return {"env": env, "creationflags": flags}
+        return {"env": env, "start_new_session": True}
 
     def _force_kill_tree(self, proc: subprocess.Popen) -> None:
         """强制终止进程及其子进程。
@@ -262,7 +448,8 @@ class Executor:
         """
         if self.windows_mode:
             try:
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+                subprocess.run([taskkill, "/PID", str(proc.pid), "/T", "/F"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                timeout=5, check=False)
             except (OSError, subprocess.SubprocessError):
@@ -371,15 +558,14 @@ class Executor:
             # 进而阻塞 device.py 的 async 主循环 → websocket 心跳/keepalive 发不出 → 服务端判离线。
             # 改为写临时文件 + proc.wait()：wait 只等直系进程退出，不等孙进程、不等 EOF；
             # 随后直接读文件内容，孙进程即使还活着也不影响读取和返回结果。
-            work_dir = os.path.join(JOB_ROOT, "exec-" + uuid.uuid4().hex[:12])
+            work_dir = new_output_directory("exec-" + uuid.uuid4().hex)
             out_path = os.path.join(work_dir, "stdout.txt")
             err_path = os.path.join(work_dir, "stderr.txt")
             out_f = err_f = None
             proc = None
             try:
-                os.makedirs(work_dir, exist_ok=True)
-                out_f = open(out_path, "wb")
-                err_f = open(err_path, "wb")
+                out_f = private_output(out_path)
+                err_f = private_output(err_path)
                 proc = subprocess.Popen(
                     argv,
                     stdin=subprocess.DEVNULL,
@@ -451,7 +637,7 @@ class Executor:
 
     # ---------- 工具 2：start_job ----------
 
-    def start_job(self, command, timeout: float | None = None) -> dict:
+    def start_job(self, command, timeout: float | None = None, *, caller="local") -> dict:
         try:
             argv = self._prepare(command)
         except ValueError as exc:
@@ -463,30 +649,24 @@ class Executor:
             # 调用方可用 query_job 观察存量任务、稍后重试（见 README「并发与频率限制」）。
             return self._concurrency_rejected("start_job", info)
         job_id = "job-" + uuid.uuid4().hex[:12]
+        job_dir = None
         try:
-            job_dir = os.path.join(JOB_ROOT, job_id)
-            os.makedirs(job_dir, exist_ok=True)
+            limit = float(timeout) if timeout is not None else None
+            job_dir = new_output_directory(job_id)
             out_path = os.path.join(job_dir, "stdout.txt")
             err_path = os.path.join(job_dir, "stderr.txt")
-            out_f = open(out_path, "wb")
-            err_f = open(err_path, "wb")
-            proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=out_f,
-                stderr=err_f,
-                **self._spawn_kwargs(),
-            )
-            out_f.close()
-            err_f.close()
+            with private_output(out_path) as out_f, private_output(err_path) as err_f:
+                proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out_f,
+                                        stderr=err_f, **self._spawn_kwargs())
             job = {
                 "job_id": job_id,
+                "owner": caller,
                 "argv": argv,
                 "proc": proc,
                 "stdout_path": out_path,
                 "stderr_path": err_path,
                 "started_at": time.monotonic(),
-                "timeout": float(timeout) if timeout is not None else None,
+                "timeout": limit,
                 "status": "running",
                 "cancelled": False,
                 "exit_code": None,
@@ -496,6 +676,10 @@ class Executor:
         except Exception:
             # 起进程失败：把刚占的槽位还回去，不让失败的 start_job 泄漏预算
             self._release_slot()
+            if job_dir is not None:
+                for name in ("stdout.txt", "stderr.txt"):
+                    (job_dir / name).unlink(missing_ok=True)
+                job_dir.rmdir()
             raise
         with self._lock:
             self._jobs[job_id] = job
@@ -539,10 +723,10 @@ class Executor:
         stderr, cut_err = truncate_text(read(job["stderr_path"]), self.max_output_bytes)
         return stdout, stderr, {"stdout": cut_out, "stderr": cut_err}
 
-    def query_job(self, job_id: str) -> dict:
+    def query_job(self, job_id: str, *, caller="local") -> dict:
         with self._lock:
             job = self._jobs.get(job_id)
-        if job is None:
+        if job is None or job["owner"] != caller:
             return {"ok": False, "error": "job 不存在：%s" % job_id}
         self._finalize(job)
         elapsed_ms = int((time.monotonic() - job["started_at"]) * 1000)
@@ -562,13 +746,13 @@ class Executor:
 
     # ---------- 工具 4：cancel_job ----------
 
-    def cancel_job(self, job_id: str) -> dict:
+    def cancel_job(self, job_id: str, *, caller="local") -> dict:
         with self._lock:
             job = self._jobs.get(job_id)
-        if job is None:
+        if job is None or job["owner"] != caller:
             return {"ok": False, "error": "job 不存在：%s" % job_id}
         if job["status"] != "running":
-            return self.query_job(job_id)
+            return self.query_job(job_id, caller=caller)
         proc: subprocess.Popen = job["proc"]
         self._terminate_tree(proc)
         try:
@@ -579,14 +763,14 @@ class Executor:
         job["cancelled"] = True
         job["note"] = "已按 cancel_job 取消"
         self._finalize(job)
-        return self.query_job(job_id)
+        return self.query_job(job_id, caller=caller)
 
     def shutdown(self) -> None:
         with self._lock:
             jobs = list(self._jobs.values())
         for job in jobs:
             if job["status"] == "running":
-                self.cancel_job(job["job_id"])
+                self.cancel_job(job["job_id"], caller=job["owner"])
 
 
 # ---------- MCP stdio 传输层（JSON-RPC 2.0，换行分隔） ----------
@@ -649,7 +833,7 @@ class McpServer:
     def __init__(self, executor: Executor):
         self.executor = executor
 
-    def dispatch(self, message: dict) -> dict | None:
+    def dispatch(self, message: dict, *, caller="local") -> dict | None:
         """处理一条 JSON-RPC 消息；通知类消息返回 None（不回包）。"""
         method = message.get("method")
         msg_id = message.get("id")
@@ -669,7 +853,7 @@ class McpServer:
         if method == "tools/list":
             return self._result(msg_id, {"tools": TOOL_DEFINITIONS})
         if method == "tools/call":
-            return self._result(msg_id, self._call_tool(params))
+            return self._result(msg_id, self._call_tool(params, caller))
         if is_notification:
             return None
         return {"jsonrpc": "2.0", "id": msg_id,
@@ -679,7 +863,7 @@ class McpServer:
     def _result(msg_id, result):
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
-    def _call_tool(self, params: dict) -> dict:
+    def _call_tool(self, params: dict, caller: str) -> dict:
         name = params.get("name")
         arguments = params.get("arguments") or {}
         try:
@@ -688,11 +872,11 @@ class McpServer:
                     arguments["command"], timeout=arguments.get("timeout"))
             elif name == "start_job":
                 result = self.executor.start_job(
-                    arguments["command"], timeout=arguments.get("timeout"))
+                    arguments["command"], timeout=arguments.get("timeout"), caller=caller)
             elif name == "query_job":
-                result = self.executor.query_job(arguments["job_id"])
+                result = self.executor.query_job(arguments["job_id"], caller=caller)
             elif name == "cancel_job":
-                result = self.executor.cancel_job(arguments["job_id"])
+                result = self.executor.cancel_job(arguments["job_id"], caller=caller)
             else:
                 result = {"ok": False, "error": "未知工具：%s" % name}
         except KeyError as exc:
@@ -775,6 +959,9 @@ def binding_banner(host: str, port: int) -> str:
                   _banner_max_concurrency(),
                   ("%d 次 / %g 秒" % (limiter.max_requests, limiter.window_seconds))
                   if limiter.enabled else "关闭"))
+    identity = ("共享模式，每个请求还需 X-Exec-Caller-Token" if "EXEC_CALLER_TOKENS" in os.environ
+                else "单用户独占模式，共享实例请配置 EXEC_CALLER_TOKENS")
+    limits += "\n调用身份：" + identity
     if is_loopback_host(host):
         return ("exec-server HTTP 模式：http://%s:%d/mcp（默认仅回环地址，只有本机能访问）\n%s"
                 % (host, port, limits))
@@ -910,8 +1097,9 @@ class _HttpHandler(BaseHTTPRequestHandler):
         provided = _extract_bearer(self.headers)
 
         # 鉴权先于一切执行：没有 token 或 token 不对直接 401，绝不 dispatch。
-        authorized = bool(expected) and bool(provided) and hmac.compare_digest(provided, expected)
-        if not authorized:
+        authorized = bool(expected and provided) and hmac.compare_digest(provided.encode(), expected.encode())
+        caller = self.server.callers.identify(self.headers) if authorized else None
+        if caller is None:
             if 0 < length <= MAX_HTTP_BODY_BYTES:
                 self.rfile.read(length)  # 读掉请求体，保持连接干净（不做任何解析与执行）
             self._send_json(401, {"error": "unauthorized", "message": "缺少或错误的 Bearer token"})
@@ -949,7 +1137,7 @@ class _HttpHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"jsonrpc": "2.0", "id": None,
                                   "error": {"code": -32600, "message": "Invalid Request"}})
             return
-        response = self.server.mcp_server.dispatch(message)
+        response = self.server.mcp_server.dispatch(message, caller=caller)
         if response is None:  # 通知类消息：Streamable HTTP 语义回 202，无响应体
             self.send_response(202)
             self.send_header("Content-Length", "0")
@@ -958,12 +1146,39 @@ class _HttpHandler(BaseHTTPRequestHandler):
         self._send_json(200, response)
 
 
+class CallerIdentities:
+    """共享模式：公共 Bearer 之外，每人另配 X-Exec-Caller-Token。缺省为独占实例。"""
+    def __init__(self, raw: str | None, shared_token: str):
+        self.tokens = None
+        if raw is None:
+            return
+        tokens = json.loads(raw)
+        if not isinstance(tokens, dict) or not tokens:
+            raise ValueError("EXEC_CALLER_TOKENS 必须为非空的调用者到私有令牌的 JSON 对象")
+        if any(not user.strip() or not isinstance(token, str) or not token.isascii()
+               or not token.strip() or token != token.strip() or token == shared_token
+               for user, token in tokens.items()) or len(set(tokens.values())) != len(tokens):
+            raise ValueError("每位调用者需要独立且不同于公共 Bearer 的 ASCII 令牌")
+        self.tokens = tokens
+
+    def identify(self, headers):
+        if self.tokens is None:
+            return "local"
+        supplied = headers.get("X-Exec-Caller-Token", "")
+        if supplied.isascii():
+            for user, token in self.tokens.items():
+                if hmac.compare_digest(token, supplied):
+                    return "http:" + user
+        return None
+
+
 class HttpTransportServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
     def __init__(self, address, mcp_server: McpServer, token: str):
         self.mcp_server = mcp_server
+        self.callers = CallerIdentities(os.environ.get("EXEC_CALLER_TOKENS"), token)
         self.expected_token = token
         self.rate_limiter = RateLimiter()  # Task #23：频率限制只挂在 HTTP 传输上
         super().__init__(address, _HttpHandler)

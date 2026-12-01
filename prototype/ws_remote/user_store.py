@@ -362,17 +362,17 @@ def _code_hash(email: str, code: str) -> str:
 def issue_email_code(db_path: str, email: str, purpose: str = "register") -> tuple[str | None, str]:
     """生成验证码返回明文（供发邮件），库里只存 hash。返回 (code, error)。
 
-    限流：同一邮箱 + purpose 60 秒内有未使用且未过期的验证码则拒绝重发。
+    已注册（含禁用）只记录冷却，返回 (None, "") 供投递层跳过发送。
+    所有有效邮箱共用相同的冷却与对外成功响应。
     """
-    email = (email or "").strip().lower()
-    if "@" not in email or len(email) > 254:
+    email = valid_email(email)
+    if not email:
         return None, "邮箱格式不正确"
-    if get_by_email(db_path, email):
-        return None, "该邮箱已注册"
-    now = datetime.now(timezone.utc)
     with _connect(db_path) as c:
+        c.execute("BEGIN IMMEDIATE")
+        now = datetime.now(timezone.utc)
         recent = c.execute(
-            "SELECT created_at FROM email_codes WHERE email=? AND purpose=? AND used=0 "
+            "SELECT created_at FROM email_codes WHERE email=? AND purpose=? "
             "ORDER BY id DESC LIMIT 1", (email, purpose)
         ).fetchone()
         if recent:
@@ -383,14 +383,17 @@ def issue_email_code(db_path: str, email: str, purpose: str = "register") -> tup
                     return None, "发送太频繁，请 %d 秒后重试" % left
             except (ValueError, TypeError):
                 pass
+        registered = c.execute(
+            "SELECT 1 FROM users WHERE email=? OR username=? LIMIT 1", (email, email)
+        ).fetchone() is not None
         code = "%06d" % secrets.randbelow(1_000_000)
         expires = (now + timedelta(seconds=CODE_TTL_SECONDS)).isoformat()
         c.execute(
             "INSERT INTO email_codes(email,code_hash,purpose,expires_at,attempts,used,created_at) "
-            "VALUES(?,?,?,?,0,0,?)",
-            (email, _code_hash(email, code), purpose, expires, now.isoformat()),
+            "VALUES(?,?,?,?,0,?,?)",
+            (email, _code_hash(email, code), purpose, expires, int(registered), now.isoformat()),
         )
-    return code, ""
+    return (None if registered else code), ""
 
 
 def verify_email_code(db_path: str, email: str, code: str, purpose: str = "register") -> tuple[bool, str]:
@@ -452,8 +455,7 @@ def register_with_email(db_path: str, email: str, code: str,
 
 # ---------- 邮箱找回密码 ----------
 # 复用 email_codes 表的 purpose='reset'，零 schema 变更。
-# 不能复用 issue_email_code()——它对已注册邮箱直接返回错误，
-# 恰好与找回场景相反（找回只允许已注册邮箱取码）。
+# 注册只给未注册邮箱投递，找回只给已注册且启用的邮箱投递。
 
 def issue_reset_code(db_path: str, email: str) -> tuple[str | None, str]:
     """仅当 email 已注册且 enabled 时生成并入库 reset 验证码，返回 (明文码, '')。

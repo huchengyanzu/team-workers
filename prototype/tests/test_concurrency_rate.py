@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -69,6 +70,26 @@ class ConcurrencyLimitTests(unittest.TestCase):
 
     def test_start_job_shares_cap_rejects_without_queue_then_recovers(self):
         ex = exec_server.Executor(allowlist={"echo", "sleep"}, max_concurrency=1)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        jobs = mock.patch.object(exec_server, "JOB_ROOT", os.path.join(tmp.name, "jobs"))
+        jobs.start()
+        self.addCleanup(jobs.stop)
+        self.addCleanup(ex.shutdown)
+
+        def assert_finished(job):
+            self.assertTrue(job["ok"], job)
+            deadline = time.monotonic() + 3
+            while True:
+                state = ex.query_job(job["job_id"])
+                self.assertTrue(state["ok"], state)
+                if state["status"] != "running":
+                    self.assertEqual(state["status"], "finished", state)
+                    self.assertEqual(state["exit_code"], 0, state)
+                    return
+                self.assertLess(time.monotonic(), deadline, "后台任务未及时退出")
+                time.sleep(0.01)
+
         first = ex.start_job("sleep 0.5")
         self.assertTrue(first["ok"], first)
 
@@ -83,9 +104,11 @@ class ConcurrencyLimitTests(unittest.TestCase):
         self.assertNotIn("job_id", rejected_job)  # 拒绝不产生半成品任务
 
         # 任务进程退出后（下一次申请槽位时自动回收）恢复
-        time.sleep(0.7)
-        self.assertTrue(ex.start_job("echo z")["ok"])
-        self.assertTrue(ex.exec_command("echo w")["ok"])
+        assert_finished(first)
+        assert_finished(ex.start_job("echo z"))
+        recovered = ex.exec_command("echo w")
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(recovered["stdout"].strip(), "w")
 
     def test_max_concurrency_env_config_and_clamping(self):
         with mock.patch.dict(os.environ, {"EXEC_MAX_CONCURRENCY": "2"}, clear=False):

@@ -8,7 +8,11 @@
 from __future__ import annotations
 
 import os
+import posixpath
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -24,7 +28,7 @@ class WindowsCompatTests(unittest.TestCase):
         self.assertEqual(exec_server.basename_any("/usr/bin/echo"), "echo")
         self.assertEqual(exec_server.basename_any(r'"C:\Program Files\a.exe"'), "a.exe")
         # 反斜杠路径在 POSIX 的 os.path.basename 下会整串返回——这是原写法在跨平台日志/校验时的坑
-        self.assertNotEqual(os.path.basename(r"C:\Tools\echo.exe"), "echo.exe")
+        self.assertNotEqual(posixpath.basename(r"C:\Tools\echo.exe"), "echo.exe")
 
     def test_split_command_windows_keeps_backslashes_and_strips_quotes(self):
         argv = exec_server.split_command(r'"C:\Program Files\echo.exe" hi', windows=True)
@@ -36,10 +40,22 @@ class WindowsCompatTests(unittest.TestCase):
         argv = exec_server.split_command(r"C:\Tools\echo.exe one two", windows=True)
         self.assertEqual(argv, [r"C:\Tools\echo.exe", "one", "two"])
 
-    def test_prepare_accepts_windows_path_when_basename_allowlisted(self):
-        ex = exec_server.Executor(allowlist={"echo.exe"}, windows_mode=True)
-        argv = ex._prepare([r"C:\Tools\echo.exe", "hi"])
-        self.assertEqual(argv, [r"C:\Tools\echo.exe", "hi"])
+    def test_prepare_accepts_only_bound_path_and_its_basename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            approved = root / "approved" / "diagnostic.exe"
+            unapproved = root / "other" / approved.name
+            for path in (approved, unapproved):
+                path.parent.mkdir(mode=0o700)
+                path.touch(mode=0o700)
+            with mock.patch.dict(os.environ, {"PATH": str(approved.parent)}):
+                ex = exec_server.Executor(allowlist=[approved.name], windows_mode=True)
+            with mock.patch.dict(os.environ, {"PATH": str(unapproved.parent)}):
+                expected = [str(approved.resolve()), "hi"]
+                self.assertEqual(ex._prepare([approved.name, "hi"]), expected)
+                self.assertEqual(ex._prepare([str(approved), "hi"]), expected)
+                with self.assertRaisesRegex(ValueError, "白名单"):
+                    ex._prepare([str(unapproved), "hi"])
 
     def test_prepare_rejects_windows_path_not_in_allowlist(self):
         ex = exec_server.Executor(allowlist={"echo.exe"}, windows_mode=True)
@@ -82,11 +98,14 @@ class WindowsCompatTests(unittest.TestCase):
             self.assertEqual(exec_server.decode_output(raw), "中文")
 
     def test_spawn_kwargs_windows_does_not_use_start_new_session(self):
-        ex = exec_server.Executor(allowlist={"cmd"}, windows_mode=True)
-        kwargs = ex._spawn_kwargs()
-        self.assertNotIn("start_new_session", kwargs)
-        posix = exec_server.Executor(allowlist={"echo"}, windows_mode=False)
-        self.assertEqual(posix._spawn_kwargs(), {"start_new_session": True})
+        windows = exec_server.Executor(allowlist=[], windows_mode=True)
+        posix = exec_server.Executor(allowlist=[], windows_mode=False)
+        env = {"KEEP_ME": "ordinary", "EXEC_TOKEN": "fixture", "EXEC_TOKEN_FILE": "unused",
+               "EXEC_CALLER_TOKENS": "fixture-callers"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, create=True):
+            self.assertEqual(windows._spawn_kwargs(), {"env": {"KEEP_ME": "ordinary"}, "creationflags": 0x200})
+            self.assertEqual(posix._spawn_kwargs(), {"env": {"KEEP_ME": "ordinary"}, "start_new_session": True})
 
 
 if __name__ == "__main__":

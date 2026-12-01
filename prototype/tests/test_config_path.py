@@ -1,18 +1,14 @@
-"""回归测试：默认配置路径必须是绝对路径，不随 CWD 漂移。
-
-复现 2026-11-24 家里电脑"重启后配置丢了"：Windows exe 的默认配置是相对路径
-"device.json"，双击/自启项工作目录不同就找不到旧配置，配置页三个框全空、设备离线。
-
-修复：resolve_default_config() 固定在 exe 所在目录，并向后兼容 CWD 下已有的旧配置。
-"""
+"""默认配置固定在用户私有目录，可信旧配置通过 load_config 迁移。"""
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PROTOTYPE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(PROTOTYPE_DIR, "ws_remote"))
@@ -26,57 +22,82 @@ class ConfigPathTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.exe_dir = self.root / "app"
-        self.exe_dir.mkdir()
+        self.exe_dir.mkdir(mode=0o700)
         self.exe = str(self.exe_dir / "team-workers-device-win.exe")
         self.cwd = self.root / "some-cwd"
-        self.cwd.mkdir()
+        self.cwd.mkdir(mode=0o700)
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_default_is_absolute_in_exe_dir(self):
-        # exe 旁无配置、CWD 也无配置 → 新配置应写到 exe 目录，且是绝对路径
-        got = device.resolve_default_config(self.exe, app_mode=False, cwd=self.cwd)
-        self.assertTrue(os.path.isabs(got), "必须是绝对路径，不能随 CWD 漂移：%s" % got)
-        self.assertEqual(Path(got).resolve(), (self.exe_dir / "device.json").resolve())
+    @staticmethod
+    def write_legacy(path, device_id):
+        path.write_text(json.dumps({"device_id": device_id}), encoding="utf-8")
+        if os.name == "posix":
+            path.chmod(0o600)
 
-    def test_exe_dir_config_takes_priority(self):
-        # exe 旁已有配置 → 用它（正常安装场景）
-        cfg = self.exe_dir / "device.json"
-        cfg.write_text("{}", encoding="utf-8")
-        got = device.resolve_default_config(self.exe, app_mode=False, cwd=self.cwd)
-        self.assertEqual(Path(got).resolve(), cfg.resolve())
+    def default_path(self, *, cwd=None, app_mode=False):
+        return Path(device.resolve_default_config(self.exe, app_mode=app_mode,
+                                                  cwd=self.cwd if cwd is None else cwd))
 
-    def test_falls_back_to_cwd_legacy_config(self):
-        # 向后兼容：exe 旁没有，但 CWD 有旧配置 → 用旧的绝对路径，不"丢配置"
-        legacy = self.cwd / "device.json"
-        legacy.write_text('{"device_id":"dev-old"}', encoding="utf-8")
-        got = device.resolve_default_config(self.exe, app_mode=False, cwd=self.cwd)
-        self.assertTrue(os.path.isabs(got))
-        self.assertEqual(Path(got), legacy.resolve())
+    def test_default_is_absolute_in_user_data_dir(self):
+        path = self.default_path()
+        self.assertTrue(path.is_absolute())
+        self.assertEqual(path, device.user_data_dir() / "device.json")
 
-    def test_cwd_change_does_not_move_exe_dir_config(self):
-        # 核心回归：从两个不同 CWD 启动，只要 exe 配置存在，结果一致
-        (self.exe_dir / "device.json").write_text("{}", encoding="utf-8")
+    def test_exe_config_migrates_before_cwd_and_private_config_wins_on_restart(self):
+        self.write_legacy(self.exe_dir / "device.json", "from-exe")
+        self.write_legacy(self.cwd / "device.json", "from-cwd")
+        with mock.patch.object(Path, "home", return_value=self.root):
+            target = self.default_path()
+            self.assertEqual(target, device.user_data_dir() / "device.json")
+            self.assertNotIn(target.parent, (self.exe_dir, self.cwd))
+            legacy = (self.exe_dir, self.cwd)
+            self.assertEqual(device.load_config(target, legacy_dirs=legacy), {"device_id": "from-exe"})
+            self.assertEqual(json.loads(target.read_text()), {"device_id": "from-exe"})
+            if os.name == "posix":
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(target.parent.stat().st_mode & 0o777, 0o700)
+            self.write_legacy(self.exe_dir / "device.json", "later")
+            self.assertEqual(device.load_config(target, legacy_dirs=legacy), {"device_id": "from-exe"})
+
+    def test_cwd_legacy_config_migrates_to_private_path(self):
+        self.write_legacy(self.cwd / "device.json", "dev-old")
+        with mock.patch.object(Path, "home", return_value=self.root):
+            target = self.default_path()
+            self.assertEqual(target, device.user_data_dir() / "device.json")
+            self.assertEqual(device.load_config(target, legacy_dirs=(self.exe_dir, self.cwd)),
+                             {"device_id": "dev-old"})
+            self.assertEqual(json.loads(target.read_text()), {"device_id": "dev-old"})
+
+    def test_cwd_change_does_not_move_private_config(self):
         other_cwd = self.root / "another"
         other_cwd.mkdir()
-        g1 = device.resolve_default_config(self.exe, app_mode=False, cwd=self.cwd)
-        g2 = device.resolve_default_config(self.exe, app_mode=False, cwd=other_cwd)
-        self.assertEqual(g1, g2, "不同工作目录应解析到同一配置路径")
+        (other_cwd / "device.json").write_text("{}")
+        expected = device.user_data_dir() / "device.json"
+        self.assertEqual(self.default_path(), expected)
+        self.assertEqual(self.default_path(cwd=other_cwd), expected)
 
-    def test_legacy_team_workers_name_in_exe_dir(self):
-        # 家里电脑实际场景：exe 在 Downloads，配置叫 team-workers-device.json（非 device.json）
-        cfg = self.exe_dir / "team-workers-device.json"
-        cfg.write_text('{"device_id":"dev-home"}', encoding="utf-8")
-        got = device.resolve_default_config(self.exe, app_mode=False, cwd=self.cwd)
-        self.assertEqual(Path(got).resolve(), cfg.resolve())
+    def test_legacy_team_workers_name_migrates_from_exe_dir(self):
+        self.write_legacy(self.exe_dir / "team-workers-device.json", "dev-home")
+        with mock.patch.object(Path, "home", return_value=self.root):
+            target = self.default_path()
+            self.assertEqual(target, device.user_data_dir() / "device.json")
+            self.assertEqual(device.load_config(target, legacy_dirs=(self.exe_dir,)), {"device_id": "dev-home"})
+            self.assertEqual(json.loads(target.read_text()), {"device_id": "dev-home"})
 
-    def test_app_mode_uses_user_dir(self):
-        # macOS .app 行为不变：固定用户目录，与 exe 位置无关
-        got = device.resolve_default_config("/Applications/team-workers-device.app/x", app_mode=True)
-        self.assertTrue(os.path.isabs(got))
-        self.assertIn("team-workers", got)
-        self.assertTrue(got.endswith("device.json"))
+    @unittest.skipUnless(os.name == "posix", "POSIX 文件权限")
+    def test_group_writable_legacy_file_is_not_migrated(self):
+        legacy = self.exe_dir / "device.json"
+        legacy.write_text('{"device_id":"untrusted"}')
+        legacy.chmod(0o620)
+        with mock.patch.object(Path, "home", return_value=self.root):
+            target = self.default_path()
+            self.assertEqual(device.load_config(target, legacy_dirs=(self.exe_dir,)), {})
+            self.assertFalse(target.exists())
+
+    def test_app_mode_uses_same_private_path(self):
+        self.assertEqual(self.default_path(app_mode=True), device.user_data_dir() / "device.json")
 
 
 if __name__ == "__main__":

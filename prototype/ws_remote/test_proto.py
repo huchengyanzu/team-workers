@@ -25,52 +25,46 @@ from exec_server import Executor, McpServer, normalize_allowlist  # noqa: E402
 
 
 class TestAllowlistNormalization(unittest.TestCase):
-    """回归：Windows 设备端残留 POSIX 白名单导致 exec 全废（家用机 2026-11-21 实测）。"""
+    """归一化保留显式批准项；实际可执行路径在 Executor 启动时绑定。"""
 
-    def test_posix_unchanged(self):
-        out = normalize_allowlist(["echo", "ls", "cat"], windows_mode=False)
-        self.assertEqual(out, {"echo", "ls", "cat"})
+    def test_posix_preserves_case_and_trims_names(self):
+        out = normalize_allowlist([" echo ", "ls", "cat", "MyTool", ""], windows_mode=False)
+        self.assertEqual(out, {"echo", "ls", "cat", "MyTool"})
 
-    def test_windows_drops_posix_only_and_keeps_valid(self):
-        # 家用机的实际配置：POSIX 全选 + 两个真 exe，归一化后只留 whoami/hostname + 兜底 cmd
+    def test_windows_retains_mixed_platform_names(self):
         cfg = ["echo", "pwd", "ls", "whoami", "cat", "sleep", "hostname", "date", "uptime", "uname"]
-        out = normalize_allowlist(cfg, windows_mode=True)
-        self.assertIn("whoami", out)
-        self.assertIn("hostname", out)
-        self.assertIn("cmd", out)  # 兜底保证有 shell，可写代码/调试
-        for posix in ("echo", "pwd", "ls", "cat", "sleep", "date", "uptime", "uname"):
-            self.assertNotIn(posix, out)
+        self.assertEqual(normalize_allowlist(cfg, windows_mode=True), set(cfg))
 
-    def test_windows_all_posix_falls_back_and_adds_shell(self):
-        out = normalize_allowlist(["echo", "ls", "cat"], windows_mode=True)
-        self.assertIn("cmd", out)
-        self.assertGreaterEqual(len(out), 2)  # 回退到 Windows 默认集
+    def test_windows_all_posix_names_stay_explicit(self):
+        self.assertEqual(normalize_allowlist(["echo", "ls", "cat"], windows_mode=True),
+                         {"echo", "ls", "cat"})
 
-    def test_windows_keeps_custom_dev_commands(self):
-        out = normalize_allowlist(["python", "git", "MYTOOL", "ls"], windows_mode=True)
-        self.assertIn("python", out)
-        self.assertIn("git", out)
-        self.assertIn("mytool", out)  # 大小写归一便于比对
-        self.assertIn("cmd", out)
-        self.assertNotIn("ls", out)
+    def test_windows_normalizes_and_deduplicates_custom_names(self):
+        out = normalize_allowlist([" python ", "git", " MYTOOL", "myTool ", "ls", " "],
+                                  windows_mode=True)
+        self.assertEqual(out, {"python", "git", "mytool", "ls"})
 
-    def test_windows_existing_shell_kept(self):
-        out = normalize_allowlist(["powershell", "whoami"], windows_mode=True)
-        self.assertIn("powershell", out)
-        self.assertIn("whoami", out)
-        # 已有 powershell 这条真 shell，不必再强塞 cmd
-        self.assertTrue({"cmd", "powershell"} & out)
+    def test_windows_keeps_only_explicit_shell(self):
+        self.assertEqual(normalize_allowlist(["PowerShell", "whoami"], windows_mode=True),
+                         {"powershell", "whoami"})
 
-    def test_empty_uses_platform_default(self):
-        self.assertEqual(normalize_allowlist([], windows_mode=False),
+    def test_only_omitted_allowlist_uses_platform_defaults(self):
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                self.assertEqual(normalize_allowlist([], windows_mode=windows), set())
+        self.assertEqual(normalize_allowlist(None, windows_mode=False),
                          {"echo", "sleep", "ls", "pwd", "whoami", "cat", "false", "true"})
-        self.assertIn("cmd", normalize_allowlist([], windows_mode=True))
+        defaults = normalize_allowlist(None, windows_mode=True)
+        self.assertIn("cmd", defaults)
+        self.assertIn("powershell", defaults)
+        self.assertNotIn("ls", defaults)
 
     def test_executor_windows_mode_applies_normalization(self):
-        ex = Executor(allowlist=["echo", "ls", "whoami"], windows_mode=True)
-        self.assertIn("whoami", ex.allowlist)
-        self.assertIn("cmd", ex.allowlist)
-        self.assertNotIn("echo", ex.allowlist)
+        ex = Executor(allowlist=[" echo ", "ls", "WHOAMI"], windows_mode=True)
+        self.assertEqual(ex.allowlist, {"echo", "ls", "whoami"})
+        for shell in ("cmd", "powershell"):
+            with self.subTest(shell=shell), self.assertRaisesRegex(ValueError, "白名单"):
+                ex._prepare([shell])
 
 
 class TestHub(unittest.TestCase):

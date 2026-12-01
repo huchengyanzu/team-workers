@@ -198,7 +198,7 @@ class TestEmailRegistration(unittest.TestCase):
         code, _ = US.issue_email_code(self.db, "d@x.com")
         US.register_with_email(self.db, "d@x.com", code, "Str0ng!Pass2026")
         _, err = US.issue_email_code(self.db, "d@x.com")
-        self.assertIn("已注册", err)
+        self.assertIn("频繁", err)  # 已消费的注册验证码仍计入同一冷却窗口
         # 不同邮箱可以独立注册（邮箱即账号，无独立用户名字段）
         code2, _ = US.issue_email_code(self.db, "e@x.com")
         u, err = US.register_with_email(self.db, "e@x.com", code2, "Str0ng!Pass2026")

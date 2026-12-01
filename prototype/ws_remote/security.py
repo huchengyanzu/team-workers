@@ -20,6 +20,7 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
@@ -149,12 +150,14 @@ class SessionStore:
             if now - s["last"] > SESSION_IDLE or now - s["created"] > SESSION_TTL:
                 self._items.pop(sid, None)
 
-    def create(self, username: str, ip: str) -> tuple[str, dict]:
+    def create(self, username: str, ip: str, user_id: int) -> tuple[str, dict]:
+        if type(user_id) is not int or user_id <= 0:
+            raise ValueError("session requires a positive user_id")
         self._gc()
         sid = secrets.token_urlsafe(32)
         now = time.time()
         self._items[sid] = {
-            "username": username, "ip": ip,
+            "username": username, "ip": ip, "user_id": user_id,
             "created": now, "last": now,
         }
         return sid, self._items[sid].copy()
@@ -166,15 +169,20 @@ class SessionStore:
         s = self._items.get(sid)
         if not s:
             return None
+        if type(s.get("user_id")) is not int or s["user_id"] <= 0:
+            self.destroy(sid)
+            return None
         s["last"] = time.time()
         return s.copy()
 
     def destroy(self, sid: str) -> None:
         self._items.pop(sid, None)
 
-    def destroy_by_user(self, username: str) -> int:
-        """删除该用户名下全部会话，返回删除数量（内存态，进程重启即失效）。"""
-        doomed = [sid for sid, s in self._items.items() if s.get("username") == username]
+    def destroy_by_user(self, user_id: int) -> int:
+        """按不可复用的 users.id 撤销全部会话，返回撤销数量。"""
+        if type(user_id) is not int or user_id <= 0:
+            return 0
+        doomed = [sid for sid, s in self._items.items() if s.get("user_id") == user_id]
         for sid in doomed:
             self._items.pop(sid, None)
         return len(doomed)
@@ -285,6 +293,15 @@ class AuditLogger:
         self.db_path = db_path
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._ensure_table(current_month())
+        # 旧分表可能只有部分列。持有写锁后再读取列信息，允许多个实例同时启动。
+        with closing(sqlite3.connect(self.db_path)) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            for (table,) in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+                if self._TABLE_RE.fullmatch(table):
+                    columns = {row[1] for row in c.execute(f"PRAGMA table_info({table})")}
+                    for column in ("actor_id", "target_owner_id"):
+                        if column not in columns:
+                            c.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
 
     def _ensure_table(self, month: str) -> str:
         if not _MONTH_RE.fullmatch(month):
@@ -292,41 +309,58 @@ class AuditLogger:
         table = "logs_" + month
         if not self._TABLE_RE.fullmatch(table):
             raise ValueError("invalid table")
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             # 表名来自内部受控 month（已正则校验），不是用户输入拼接
             c.execute(
                 f"CREATE TABLE IF NOT EXISTS {table} ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                 "ts TEXT NOT NULL, actor TEXT NOT NULL, ip TEXT NOT NULL, "
                 "action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', "
-                "detail TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT 'ok')"
+                "detail TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT 'ok', "
+                "actor_id INTEGER NOT NULL DEFAULT 0, target_owner_id INTEGER NOT NULL DEFAULT 0)"
             )
             c.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
         return table
 
     def log(self, action: str, actor: str = "-", ip: str = "-",
-            target: str = "", detail: str = "", result: str = "ok") -> None:
+            target: str = "", detail: str = "", result: str = "ok",
+            actor_id: int = 0, target_owner_id: int = 0) -> None:
         month = current_month()
         table = self._ensure_table(month)
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             c.execute(
-                f"INSERT INTO {table}(ts,actor,ip,action,target,detail,result) "
-                "VALUES(?,?,?,?,?,?,?)",
+                f"INSERT INTO {table}(ts,actor,ip,action,target,detail,result,actor_id,target_owner_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (now_iso(), actor[:128], ip[:64], action[:64],
-                 target[:256], detail[:1000], result[:32]),
+                 target[:256], detail[:1000], result[:32], actor_id, target_owner_id),
             )
 
     @staticmethod
-    def _scope_clause(scope: dict | None) -> tuple[str, list[str]]:
-        """把日志可见范围编译成 SQL 条件与参数。
+    def _scope_clause(scope: dict | None, actor_id: int = 0,
+                      target_owner_id: int = 0) -> tuple[str, list]:
+        """普通用户传 {"user_id": uid}，可见本人操作或当时归其所有的目标。
 
-        scope=None 表示管理员，不过滤；普通用户传
-        {"actors": [...], "targets": [...]}，语义为
-        actor 命中 actors 或 target 命中 targets。
-        显式传了 scope 但两项都为空时返回恒假条件，避免误放开全库。
+        显式 ID 过滤器取交集。旧 actors/targets 仅可在已有 ID 范围内缩小结果。
         """
+        clauses, params = [], []
+        for column, uid in (("actor_id", actor_id), ("target_owner_id", target_owner_id)):
+            if type(uid) is not int or uid < 0:
+                return "1=0", []
+            if uid:
+                clauses.append(column + " = ?")
+                params.append(uid)
         if scope is None:
-            return "", []
+            return " AND ".join(clauses), params
+        if "user_id" in scope:
+            uid = scope["user_id"]
+            if type(uid) is not int or uid <= 0:
+                return "1=0", []
+            clauses.append("(actor_id = ? OR target_owner_id = ?)")
+            params.extend((uid, uid))
+            if "actors" not in scope and "targets" not in scope:
+                return " AND ".join(clauses), params
+        if not clauses:
+            return "1=0", []
         actors = list(dict.fromkeys(str(x) for x in (scope.get("actors") or [])))
         targets = list(dict.fromkeys(str(x) for x in (scope.get("targets") or [])))
         parts: list[str] = []
@@ -339,7 +373,8 @@ class AuditLogger:
             args.extend(targets)
         if not parts:
             return "1=0", []
-        return "(" + " OR ".join(parts) + ")", args
+        clauses.append("(" + " OR ".join(parts) + ")")
+        return " AND ".join(clauses), params + args
 
     @staticmethod
     def _day_bounds(day: str) -> tuple[str, str]:
@@ -356,10 +391,11 @@ class AuditLogger:
 
     def query(self, month: str = "", actor: str = "", action: str = "",
               result: str = "", page: int = 1, page_size: int = 20,
-              day: str = "", scope: dict | None = None) -> dict:
+              day: str = "", scope: dict | None = None, actor_id: int = 0,
+              target_owner_id: int = 0) -> dict:
         """查询审计日志。day=YYYY-MM-DD 时按本地自然日精确过滤（可跨 UTC 月分表）。
 
-        scope=None 为管理员（全量）；普通用户须传可见范围，按 actor/target 过滤。
+        scope=None 为管理查询；普通用户须传基于用户 ID 的可见范围。
         """
         day = (day or "").strip()
         if day and not _DAY_RE.fullmatch(day):
@@ -376,7 +412,7 @@ class AuditLogger:
             clauses.append("result = ?")
             args.append(result)
         # 权限过滤必须落在 SQL 层，不能查完再在 Python 里裁，否则分页/总数都会泄露。
-        scope_clause, scope_args = self._scope_clause(scope)
+        scope_clause, scope_args = self._scope_clause(scope, actor_id, target_owner_id)
         if scope_clause:
             clauses.append(scope_clause)
             args.extend(scope_args)
@@ -398,7 +434,7 @@ class AuditLogger:
             where = (" WHERE " + " AND ".join(clauses + day_clause)) if (clauses or day_clause) else ""
             day_args = args + [start, end]
             rows_all = []
-            with sqlite3.connect(self.db_path) as c:
+            with closing(sqlite3.connect(self.db_path)) as c, c:
                 for m in months:
                     table = self._ensure_table(m)
                     rows_all.extend(c.execute(
@@ -414,7 +450,7 @@ class AuditLogger:
                 raise ValueError("month must be YYYYMM")
             table = self._ensure_table(month)
             where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-            with sqlite3.connect(self.db_path) as c:
+            with closing(sqlite3.connect(self.db_path)) as c, c:
                 total = c.execute(f"SELECT COUNT(*) FROM {table}{where}", args).fetchone()[0]
                 rows = c.execute(
                     f"SELECT ts,actor,ip,action,target,detail,result FROM {table}{where} "
@@ -437,7 +473,7 @@ class AuditLogger:
         scope_clause, scope_args = self._scope_clause(scope)
         where = (" WHERE " + scope_clause) if scope_clause else ""
         actions: set[str] = set()
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             names = [r[0] for r in c.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'logs_%'"
             ).fetchall()]

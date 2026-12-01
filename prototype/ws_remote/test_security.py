@@ -48,7 +48,7 @@ class TestCaptcha(unittest.TestCase):
 class TestSession(unittest.TestCase):
     def test_create_get_destroy(self):
         s = SessionStore()
-        sid, _ = s.create("admin", "1.2.3.4")
+        sid, _ = s.create("admin", "1.2.3.4", 1)
         self.assertEqual(s.get(sid)["username"], "admin")
         s.destroy(sid)
         self.assertIsNone(s.get(sid))
