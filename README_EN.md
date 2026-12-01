@@ -14,7 +14,7 @@ and deployment scripts.
 | `prototype/ws_remote/` | Server (Hub + HTTP API + web admin console) and device client source |
 | `skill/device-remote/` | Agent skill: CLI script `remote.py` (14 subcommands) plus SKILL.md / README.md |
 | `deploy/` | Server deployment guide and a systemd unit example |
-| `packaging/` | Build scripts and configuration (release binaries are not committed; see Releases) |
+| `packaging/` | Build scripts and configuration (release binaries are not committed; they are served by the admin download center) |
 
 ## Quick start
 

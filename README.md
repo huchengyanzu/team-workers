@@ -12,7 +12,7 @@
 | `prototype/ws_remote/` | 服务端（Hub + HTTP API + Web 管理台）与设备端源码 |
 | `skill/device-remote/` | Agent 技能：CLI 脚本 `remote.py`（14 个子命令）+ SKILL.md / README.md |
 | `deploy/` | 服务端部署说明与 systemd 示例 |
-| `packaging/` | 打包脚本与构建配置（发行二进制不入库，走 Releases） |
+| `packaging/` | 打包脚本与构建配置（发行二进制不入库，由管理台「下载中心」分发） |
 
 ## 快速开始
 

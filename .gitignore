@@ -30,7 +30,7 @@ dist/
 *.pkg
 *.spec.bak
 
-# ---- 发行二进制（走 GitHub Releases，不入库）----
+# ---- 发行二进制（不入库，由管理台「下载中心」分发）----
 *.exe
 *.app/
 *.zip
