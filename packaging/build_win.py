@@ -48,8 +48,14 @@ if not exec_server.exists():
 dll_dir = Path(os.environ.get("CONDA_DLL_DIR", str(CONDA.parent / "Library" / "bin")))
 libssl = dll_dir / "libssl-3-x64.dll"
 libcrypto = dll_dir / "libcrypto-3-x64.dll"
+# ctypes 依赖：anaconda 的 _ctypes.pyd 链接 Library/bin/ffi.dll，
+# PyInstaller 不会自动收集，漏掉时 exe 里 import ctypes 会报
+# 「DLL load failed while importing _ctypes」，表现为设备端启动即崩溃。
+libffi = dll_dir / "ffi.dll"
 if sys.platform == "win32" and (not libssl.exists() or not libcrypto.exists()):
     raise SystemExit("找不到 anaconda SSL DLL：%s / %s" % (libssl, libcrypto))
+if sys.platform == "win32" and not libffi.exists():
+    raise SystemExit("找不到 ctypes 依赖 DLL：%s" % libffi)
 
 cmd = [
     sys.executable, "-m", "PyInstaller", "--onefile", "--clean", "--noconfirm",
@@ -59,11 +65,13 @@ cmd = [
     "--add-data", f"{SRC / 'ui' / 'theme.css'};ui",
 ]
 if sys.platform == "win32":
-    cmd += ["--add-binary", f"{libssl};.", "--add-binary", f"{libcrypto};."]
+    cmd += ["--add-binary", f"{libssl};.", "--add-binary", f"{libcrypto};.",
+            "--add-binary", f"{libffi};."]
 cmd += [
     "--hidden-import", "websockets",
     "--hidden-import", "exec_server",
     "--hidden-import", "docker_policy",
+    "--hidden-import", "ctypes",
     "--hidden-import", "shlex",
     "--hidden-import", "locale",
     "--hidden-import", "signal",

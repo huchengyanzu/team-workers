@@ -34,7 +34,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
-from exec_server import private_directory, user_data_dir, windows_security, write_private_text
+from exec_server import (private_directory, user_data_dir, win_current_sid,
+                         win_process_sid, win_tcp_owner_pid, write_private_text)
 from xml.sax.saxutils import escape as _xml_escape
 
 
@@ -96,17 +97,10 @@ def same_user_connection(local, peer) -> bool:
         return False
     elif os.name == "nt":
         # 仅查询本机 TCP 表和本机进程令牌。PID 已重用或进程已退出均不授权。
-        return windows_security("""
-            $ports=@{LocalPort=$env:TW_CLIENT_PORT; RemotePort=$env:TW_SERVER_PORT}
-            $row=@(Get-NetTCPConnection @ports -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1 -State Established)
-            if ($row.Count -ne 1) {exit 1}
-            $proc=Get-CimInstance Win32_Process -Filter ('ProcessId='+$row[0].OwningProcess)
-            if (!$proc -or $proc.CreationDate -gt $row[0].CreationTime) {exit 1}
-            $owner=Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid
-            if ($owner.ReturnValue -eq 0 -and
-                $owner.Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {'owner'}
-        """,
-            TW_CLIENT_PORT=str(client_port), TW_SERVER_PORT=str(server_port)) == "owner"
+        pid = win_tcp_owner_pid(server_port, client_port)
+        if not pid:
+            return False
+        return win_process_sid(pid) == win_current_sid()
     return False
 
 

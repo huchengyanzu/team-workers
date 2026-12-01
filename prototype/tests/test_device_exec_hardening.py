@@ -255,5 +255,29 @@ class AdminViewTests(unittest.TestCase):
             subprocess.run([node, "-e", harness], check=True, capture_output=True)
 
 
+class WindowsAclTrustTests(unittest.TestCase):
+    """Windows ACL 的主体判定：属主自身标识不能被当成「别人」。"""
+
+    def setUp(self):
+        self.me = "S-1-5-21-111-222-333-1001"
+        self.trusted = ex._WIN_TRUSTED_FIXED | {self.me}
+
+    def test_owner_placeholders_are_not_other_users(self):
+        # 新建目录默认 DACL 会带 OWNER RIGHTS 全权；CREATOR OWNER 同为属主占位。
+        self.assertFalse(ex.win_untrusted_writer("S-1-3-4", self.trusted))
+        self.assertFalse(ex.win_untrusted_writer("S-1-3-0", self.trusted))
+        self.assertFalse(ex.win_untrusted_writer("S-1-5-18", self.trusted))
+        self.assertFalse(ex.win_untrusted_writer("S-1-5-32-544", self.trusted))
+        self.assertFalse(ex.win_untrusted_writer(self.me, self.trusted))
+
+    def test_other_local_users_and_shared_groups_are_other_users(self):
+        for sid in ("S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-4",
+                    "S-1-5-21-111-222-333-1002"):
+            self.assertTrue(ex.win_untrusted_writer(sid, self.trusted), sid)
+
+    def test_unparsable_sid_fails_closed(self):
+        self.assertTrue(ex.win_untrusted_writer("", self.trusted))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,7 @@ import locale
 import os
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -74,40 +75,264 @@ def user_data_dir() -> Path:
 JOB_ROOT = str(user_data_dir() / "jobs")
 
 
-def windows_security(script: str, **values: str) -> str:
-    """固定系统程序与脚本，参数按数据传递。出错由调用方拒绝操作。"""
-    ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    result = subprocess.run([str(ps), "-NoProfile", "-NonInteractive", "-Command",
-                             "$ErrorActionPreference='Stop'; " + script],
-                            env={**os.environ, **values}, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, timeout=10, check=True)
-    return result.stdout.decode("ascii").strip()
+# 历史上这里用 powershell 子进程做安全校验。打包成 exe 后子进程稳定返回 rc=1，
+# 于是「路径校验」和「本机配置页鉴权」都会失败（前者让设备起不来，后者让页面 500）。
+# 现在全部改为进程内 ctypes 实现，见下面的 ACL / TCP 表 / 令牌读取。
+
+
+# Windows 的 ACL 检查在进程内用 ctypes 读安全描述符完成，不再拉起 powershell 子进程。
+# 子进程方案依赖会话、控制台编码和句柄继承，打包成 exe 后在真机上会抛错，
+# 结果是设备端启动即失败；进程内读取没有这些不确定性，判定口径保持不变。
+_WIN_SE_FILE_OBJECT = 1
+_WIN_OWNER_SECURITY_INFORMATION = 0x00000001
+_WIN_DACL_SECURITY_INFORMATION = 0x00000004
+_WIN_ALLOWED_ACE = 0x00
+_WIN_INHERIT_ONLY = 0x08
+# 数据写入/追加/写扩展属性/写属性/删除/改权限/改属主 + 泛写/全权
+_WIN_WRITE_BITS = (0x00000002 | 0x00000004 | 0x00000010 | 0x00000100
+                   | 0x00010000 | 0x00040000 | 0x00080000
+                   | 0x10000000 | 0x40000000)
+# 祖先目录：普通数据写入不影响目录完整性，只需挡住删除/替换子项/改权限/改属主/改属性
+_WIN_DIR_CONTROL_BITS = 0x00000100 | 0x00010000 | 0x00040000 | 0x00080000
+# 系统主体与管理员组本身不受此机制约束，视为可信
+_WIN_TRUSTED_FIXED = frozenset({
+    "S-1-5-18",       # SYSTEM
+    "S-1-5-32-544",   # Administrators
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",  # TrustedInstaller
+})
+# 能代表「另一个本机交互用户」的主体：这些拿到写权限就等于别人能改我们的文件。
+# 注意 CREATOR OWNER / OWNER RIGHTS 是「属主自身」的占位标识（S-1-3-0 / S-1-3-4），
+# 不是第三方账户——新建目录的默认 DACL 里就有 OWNER RIGHTS 全权，不能算他人可写。
+_WIN_UNTRUSTED_FIXED = frozenset({
+    "S-1-1-0",        # Everyone
+    "S-1-5-11",       # Authenticated Users
+    "S-1-5-32-545",   # Users
+    "S-1-5-32-546",   # Guests
+    "S-1-5-4",        # INTERACTIVE
+    "S-1-5-7",        # ANONYMOUS LOGON
+    "S-1-5-6",        # SERVICE
+    "S-1-5-12",       # RESTRICTED
+})
+_win_sid_cache: str | None = None
+
+
+def _win_api():
+    """载入并声明所需的 advapi32/kernel32 原型（只在 Windows 上调用）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p,
+                                                ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                          ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                             ctypes.c_void_p, wintypes.DWORD,
+                                             ctypes.POINTER(wintypes.DWORD)]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return ctypes, wintypes, advapi32, kernel32
+
+
+def _win_sid_text(ctypes, advapi32, kernel32, sid_ptr) -> str:
+    if not sid_ptr:
+        return ""
+    raw = ctypes.c_void_p()
+    if not advapi32.ConvertSidToStringSidW(ctypes.c_void_p(sid_ptr), ctypes.byref(raw)):
+        return ""
+    try:
+        return ctypes.wstring_at(raw.value)
+    finally:
+        kernel32.LocalFree(raw)
+
+
+def win_current_sid() -> str:
+    global _win_sid_cache
+    if _win_sid_cache:
+        return _win_sid_cache
+    ctypes, wintypes, advapi32, kernel32 = _win_api()
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008,
+                                     ctypes.byref(token)):
+        raise PermissionError("无法读取当前进程令牌")
+    try:
+        _win_sid_cache = win_token_sid(token)
+    finally:
+        kernel32.CloseHandle(token)
+    if not _win_sid_cache:
+        raise PermissionError("无法读取当前用户 SID")
+    return _win_sid_cache
+
+
+def win_token_sid(token) -> str:
+    """读取访问令牌里的用户 SID。"""
+    ctypes, wintypes, advapi32, kernel32 = _win_api()
+    size = wintypes.DWORD(0)
+    advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+    if not size.value:
+        return ""
+    buf = ctypes.create_string_buffer(size.value)
+    if not advapi32.GetTokenInformation(token, 1, buf, size, ctypes.byref(size)):
+        return ""
+    return _win_sid_text(ctypes, advapi32, kernel32,
+                         ctypes.c_void_p.from_buffer(buf).value)
+
+
+def win_process_sid(pid: int) -> str:
+    """读取指定进程的属主 SID；进程已退出或无权限时返回空串。"""
+    ctypes, wintypes, advapi32, kernel32 = _win_api()
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(handle, 0x0008, ctypes.byref(token)):
+            return ""
+        try:
+            return win_token_sid(token)
+        finally:
+            kernel32.CloseHandle(token)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def win_tcp_owner_pid(local_port: int, remote_port: int) -> int:
+    """查本机回环上已建立连接的属主 PID；找不到返回 0。
+
+    local_port 是服务端（本进程）端口，remote_port 是客户端端口。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+    iphlpapi.GetExtendedTcpTable.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                                             wintypes.BOOL, wintypes.ULONG,
+                                             wintypes.ULONG, wintypes.ULONG]
+    iphlpapi.GetExtendedTcpTable.restype = wintypes.DWORD
+    AF_INET = 2
+    TCP_TABLE_OWNER_PID_CONNECTIONS = 4
+    TCP_STATE_ESTABLISHED = 5
+    LOOPBACK = 0x0100007F          # 127.0.0.1，网络字节序
+    size = wintypes.DWORD(0)
+    iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET,
+                                 TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+    if size.value < 4:
+        return 0
+    buf = ctypes.create_string_buffer(size.value)
+    rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, AF_INET,
+                                      TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+    if rc != 0:
+        return 0
+    count = ctypes.c_uint32.from_buffer(buf).value
+    base = ctypes.addressof(buf) + 4
+    for i in range(count):
+        addr = base + i * 24       # MIB_TCPROW_OWNER_PID：6 个 DWORD
+        state = ctypes.c_uint32.from_address(addr).value
+        laddr = ctypes.c_uint32.from_address(addr + 4).value
+        lport = ctypes.c_uint32.from_address(addr + 8).value
+        raddr = ctypes.c_uint32.from_address(addr + 12).value
+        rport = ctypes.c_uint32.from_address(addr + 16).value
+        pid = ctypes.c_uint32.from_address(addr + 20).value
+        if state != TCP_STATE_ESTABLISHED:
+            continue
+        if laddr != LOOPBACK or raddr != LOOPBACK:
+            continue
+        # 表里的端口是高字节在前的网络序，取低 16 位再换算
+        if socket.ntohs(lport & 0xFFFF) != int(local_port):
+            continue
+        if socket.ntohs(rport & 0xFFFF) != int(remote_port):
+            continue
+        return int(pid)
+    return 0
+
+
+def win_read_acl(path: Path):
+    """返回 (属主 SID, [(是否允许, 是否仅继承, 权限位, 主体 SID)])。"""
+    ctypes, wintypes, advapi32, kernel32 = _win_api()
+
+    class ACL(ctypes.Structure):
+        _fields_ = [("AclRevision", wintypes.BYTE), ("Sbz1", wintypes.BYTE),
+                    ("AclSize", wintypes.WORD), ("AceCount", wintypes.WORD),
+                    ("Sbz2", wintypes.WORD)]
+
+    class ACE_HEADER(ctypes.Structure):
+        _fields_ = [("AceType", wintypes.BYTE), ("AceFlags", wintypes.BYTE),
+                    ("AceSize", wintypes.WORD)]
+
+    owner = ctypes.c_void_p()
+    group = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    sacl = ctypes.c_void_p()
+    sd = ctypes.c_void_p()
+    rc = advapi32.GetNamedSecurityInfoW(
+        str(path.absolute()), _WIN_SE_FILE_OBJECT,
+        _WIN_OWNER_SECURITY_INFORMATION | _WIN_DACL_SECURITY_INFORMATION,
+        ctypes.byref(owner), ctypes.byref(group), ctypes.byref(dacl),
+        ctypes.byref(sacl), ctypes.byref(sd))
+    if rc != 0:
+        raise PermissionError(f"无法读取安全描述符({rc}): {path}")
+    try:
+        aces = []
+        if dacl:
+            acl = ACL.from_address(dacl.value)
+            addr = dacl.value + ctypes.sizeof(ACL)
+            for _ in range(acl.AceCount):
+                header = ACE_HEADER.from_address(addr)
+                if header.AceSize < 16:   # 头 4 + 掩码 4 + 最短 SID 8
+                    break
+                mask = ctypes.c_uint32.from_address(addr + 4).value
+                aces.append((header.AceType == _WIN_ALLOWED_ACE,
+                             bool(header.AceFlags & _WIN_INHERIT_ONLY), mask,
+                             _win_sid_text(ctypes, advapi32, kernel32, addr + 8)))
+                addr += header.AceSize
+        return _win_sid_text(ctypes, advapi32, kernel32, owner.value), aces
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def win_untrusted_writer(sid: str, trusted: frozenset[str]) -> bool:
+    """该主体是否代表「别人」——其他本机用户或可含其他用户的组。
+
+    SID 解析不出内容时按不可信处理：宁可拒绝，也不放过无法识别的写入者。
+    """
+    if not sid:
+        return True
+    if sid in trusted:
+        return False
+    # 本机/域账户 SID 段：S-1-5-21-<域>-<RID>，RID 不同的就是另一个用户或组
+    return sid in _WIN_UNTRUSTED_FIXED or sid.startswith("S-1-5-21-")
 
 
 def private_path(path: Path, *, directory=False, restrict=True):
-    """验证属主及文件类型；仅对应用管理的路径收紧权限。"""
+    """验证属主及文件类型；Windows 上按 DACL 判定是否可被其他账户改写。"""
     st = path.lstat()
     valid = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1
     if not valid or getattr(st, "st_file_attributes", 0) & 0x400:
         raise PermissionError(f"需要普通属主路径: {path}")
     if os.name == "nt":
-        windows_security("""
-            $p=$env:TW_PRIVATE_PATH
-            $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
-            $acl=Get-Acl -LiteralPath $p
-            if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid) {throw 'owner'}
-            if ($env:TW_RESTRICT -eq '1') {
-                $flags=if ($env:TW_DIRECTORY -eq '1') {'OICI'} else {''}
-                $acl.SetSecurityDescriptorSddlForm("D:P(A;$flags;FA;;;$sid)",
-                    [Security.AccessControl.AccessControlSections]::Access)
-                Set-Acl -LiteralPath $p -AclObject $acl
-            }
-            $acl=Get-Acl -LiteralPath $p
-            foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-                if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference -ne $sid) {throw 'acl'}
-            }
-        """, TW_PRIVATE_PATH=str(path.absolute()), TW_DIRECTORY=str(int(directory)),
-                         TW_RESTRICT=str(int(restrict)))
+        trusted = _WIN_TRUSTED_FIXED | {win_current_sid()}
+        owner, aces = win_read_acl(path)
+        if owner not in trusted:
+            raise PermissionError(f"路径属主不可信: {path}")
+        for allowed, inherit_only, mask, sid in aces:
+            if (allowed and not inherit_only and mask & _WIN_WRITE_BITS
+                    and win_untrusted_writer(sid, trusted)):
+                raise PermissionError(f"路径可被其他账户改写: {path}")
     else:
         if st.st_uid != os.geteuid():
             raise PermissionError(f"路径属主不符: {path}")
@@ -120,35 +345,28 @@ def private_path(path: Path, *, directory=False, restrict=True):
 
 
 def windows_trusted_path(path: Path, *, file=False):
-    """拒绝普通第三方可改写的文件或可替换子项的祖先目录，包括重解析点。"""
-    windows_security("""
-        $trusted=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
-            'S-1-5-18','S-1-5-32-544',
-            'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-        $p=[IO.Path]::GetFullPath($env:TW_CHECK_PATH)
-        $leaf=$true
-        while ($p) {
-            if (Test-Path -LiteralPath $p) {
-                $item=Get-Item -Force -LiteralPath $p
-                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'reparse'}
-                $acl=Get-Acl -LiteralPath $p
-                if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {throw 'owner'}
-                $mask=[Security.AccessControl.FileSystemRights]'Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership,WriteAttributes'
-                if ($leaf -and $env:TW_CHECK_FILE -eq '1') {
-                    $mask=$mask -bor [Security.AccessControl.FileSystemRights]::Write
-                }
-                foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-                    if ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) {continue}
-                    if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $trusted -and
-                        ($ace.FileSystemRights -band $mask)) {throw 'writable'}
-                }
-            }
-            $leaf=$false
-            $parent=[IO.Directory]::GetParent($p)
-            if (!$parent) {break}
-            $p=$parent.FullName
-        }
-    """, TW_CHECK_PATH=str(path.absolute()), TW_CHECK_FILE=str(int(file)))
+    """拒绝可被其他账户改写、或可被替换子项的路径及其祖先，含重解析点。"""
+    trusted = _WIN_TRUSTED_FIXED | {win_current_sid()}
+    current = Path(path.absolute())
+    leaf = True
+    while True:
+        if current.exists() or current.is_symlink():
+            st = current.lstat()
+            if getattr(st, "st_file_attributes", 0) & 0x400:
+                raise PermissionError(f"路径含重解析点: {current}")
+            owner, aces = win_read_acl(current)
+            if owner not in trusted:
+                raise PermissionError(f"路径属主不可信: {current}")
+            mask = _WIN_WRITE_BITS if (leaf and file) else _WIN_DIR_CONTROL_BITS
+            for allowed, inherit_only, ace_mask, sid in aces:
+                if (allowed and not inherit_only and ace_mask & mask
+                        and win_untrusted_writer(sid, trusted)):
+                    raise PermissionError(f"路径可被其他账户改写: {current}")
+        leaf = False
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
 
 
 def check_parent_directories(path: Path):

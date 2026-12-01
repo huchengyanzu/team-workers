@@ -122,7 +122,7 @@
     <!-- 步骤 2：命令白名单 -->
     <section id="step-2" class="card card-pad hidden">
       <div class="card-title">命令白名单</div>
-      <div class="card-sub" style="margin-bottom:var(--sp-5)">仅白名单内的命令可被远程执行；留空表示不额外限制（沿用执行内核默认策略）</div>
+      <div class="card-sub" style="margin-bottom:var(--sp-5)">仅白名单内的命令可被远程执行；留空表示拒绝全部命令，请至少勾选需要的命令</div>
       <div class="field">
         <div class="row-between" style="align-items:center;margin-bottom:6px">
           <label class="label" style="margin:0">常用命令（勾选允许执行）</label>
@@ -533,7 +533,7 @@
       box.appendChild(kv('显示名', $('display-name').value.trim() || '—'));
       box.appendChild(kv('平台', $('platform').value || '自动检测'));
       box.appendChild(kv('私钥', $('dev-key').value ? '本次将更新为新值' : (keyConfigured ? '保持不变（不回显）' : '未配置')));
-      box.appendChild(kv('白名单命令', allowlist.length ? allowlist.join(', ') : '（不额外限制）'));
+      box.appendChild(kv('白名单命令', allowlist.length ? allowlist.join(', ') : '（空 · 拒绝全部命令）'));
       box.appendChild(kv('文件访问范围', (rootsMode === 'restricted' && allowedRoots.length)
         ? ('仅 ' + allowedRoots.length + ' 个目录：' + allowedRoots.join('; '))
         : '不限目录（可访问任意路径）'));
@@ -557,7 +557,13 @@
       var btn = $('btn-save'); btn.disabled = true; btn.textContent = '保存中…';
       try {
         var res = await api('/api/local/config', { method: 'POST', body: cfg });
-        if (res.ok) { toast('配置已保存，正在连接…'); refreshStatus(); }
+        if (res.ok) {
+          var st = await api('/api/local/status');
+          var hint = (st.data && st.data.error) || '';
+          if (hint) toast(hint);
+          else toast('配置已保存，正在连接…');
+          refreshStatus();
+        }
         else { err.textContent = (res.data && res.data.error) || '保存失败，请检查本地服务'; }
       } catch (e) { err.textContent = '无法连接本地配置服务（:18770），请确认已启动'; }
       finally { btn.disabled = false; btn.textContent = '保存并连接'; }
