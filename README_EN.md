@@ -1,0 +1,57 @@
+# team-workers · Remote Device Control Platform
+
+English · [简体中文](README.md)
+
+A remote control platform built on persistent WebSocket connections. It lets AI agents
+run commands, read/write files and manage devices on controlled machines. The repository
+includes the server, web admin console, device clients for three platforms, an agent skill
+and deployment scripts.
+
+## Layout
+
+| Directory | Contents |
+|---|---|
+| `prototype/ws_remote/` | Server (Hub + HTTP API + web admin console) and device client source |
+| `skill/device-remote/` | Agent skill: CLI script `remote.py` (14 subcommands) plus SKILL.md / README.md |
+| `deploy/` | Server deployment guide and a systemd unit example |
+| `packaging/` | Build scripts and configuration (release binaries are not committed; see Releases) |
+
+## Quick start
+
+### 1. Start the server
+See `deploy/README.md`. The server binds only to loopback HTTP ports; terminate public
+HTTPS at a reverse proxy such as Caddy or Nginx. Sign in at `/login.html` in your browser,
+which then takes you to the admin console at `/admin.html`.
+
+### 2. Configure the agent skill
+```bash
+cp skill/device-remote/scripts/config.local.json.example skill/device-remote/scripts/config.local.json
+# edit server / token
+python3 skill/device-remote/scripts/remote.py list
+```
+See `skill/device-remote/SKILL.md` for details.
+
+### 3. Device clients
+In the admin console, open "Downloads" and grab the binary for your operating system,
+then enter the server address (`wss://<your-domain>/ws`), device ID and device key to come online.
+
+## Security model
+
+- **Control token**: one per user; you can only control devices under your own account. Other users' devices return 404.
+- **Device key**: shown only once at creation or reset; never written to disk or logs. It is a different credential from the control token.
+- **Command grading**: green (read-only) runs directly; yellow (write/overwrite) requires prior notice; red (delete / system paths / irreversible) requires explicit second confirmation.
+- **No silent offline**: an offline device is always reported as offline, never faked with a result.
+
+## Configuration and credentials
+
+All tokens, passwords and mail delivery credentials are supplied through `.env` or
+`config.local.json` and are **never committed**. See `.env.example`. The admin password is
+passed in via the `ADMIN_PASSWORD` environment variable (`server.py` reads it as the default
+for `--admin-pass`); email verification codes are sent via Resend using `RESEND_API_KEY`,
+so an SMTP account password / email app password is no longer used.
+
+## License
+
+Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE): free use, modification
+and redistribution for **noncommercial purposes** such as personal research, experimentation
+and study. Commercial use is prohibited. Contact the author for commercial licensing.

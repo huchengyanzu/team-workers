@@ -1,5 +1,7 @@
 # team-workers · 远程设备控制平台
 
+[English](README_EN.md) · 简体中文
+
 通过 WebSocket 长连接，让 AI Agent 在受控设备上执行命令、读写文件、管理设备。
 包含服务端、管理台、三端设备程序、Agent Skill 与部署脚本。
 
@@ -8,14 +10,15 @@
 | 目录 | 内容 |
 |---|---|
 | `prototype/ws_remote/` | 服务端（Hub + HTTP API + Web 管理台）与设备端源码 |
-| `skill/device-remote/` | Agent 技能：CLI 脚本 `remote.py`（13 个子命令）+ SKILL.md / README.md |
+| `skill/device-remote/` | Agent 技能：CLI 脚本 `remote.py`（14 个子命令）+ SKILL.md / README.md |
 | `deploy/` | 服务端部署说明与 systemd 示例 |
 | `packaging/` | 打包脚本与构建配置（发行二进制不入库，走 Releases） |
 
 ## 快速开始
 
 ### 1. 启动服务端
-见 `deploy/README.md`。服务端监听 HTTPS，管理台在 `/admin.html`。
+见 `deploy/README.md`。服务端只绑定回环 HTTP 端口，公网 HTTPS 由 Caddy / Nginx 等反向代理终止；
+浏览器从 `/login.html` 登录，登录后进入管理台 `/admin.html`。
 
 ### 2. 配置 Agent Skill
 ```bash
@@ -37,9 +40,11 @@ python3 skill/device-remote/scripts/remote.py list
 
 ## 配置与凭证
 
-所有 token、密码、邮箱授权码均通过 `.env` 或 `config.local.json` 提供，**不入库**。
-模板见 `.env.example`。部署脚本中涉及的密码必须通过环境变量 `NEW_ADMIN_PASSWORD` 传入。
+所有 token、密码与邮件发信凭证均通过 `.env` 或 `config.local.json` 提供，**不入库**。
+模板见 `.env.example`。服务端管理员口令通过环境变量 `ADMIN_PASSWORD` 传入（`server.py` 的 `--admin-pass`
+默认读取该变量）；邮箱验证码走 Resend，凭证为 `RESEND_API_KEY`，不再使用邮箱授权码 / SMTP 口令。
 
 ## 许可
 
-待定（开源前请补充 LICENSE）。
+采用 [PolyForm Noncommercial License 1.0.0](LICENSE)：允许个人研究、实验、学习等**非商业用途**下自由使用、修改与分发，
+禁止商业使用。商用授权请联系作者。
