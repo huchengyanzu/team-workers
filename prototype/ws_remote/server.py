@@ -465,7 +465,7 @@ class Hub:
                     state = "done" if ok else "failed"
                     # 越权保护：设备只能回传自己任务的结果，不得篡改他人任务
                     if not self.set_task_state(task_id, state, result=result, device_id=device_id):
-                        self.hub.audit.log("task_result_rejected", actor=device_id, ip="-",
+                        self.audit.log("task_result_rejected", actor=device_id, ip="-",
                                            target=str(task_id), result="fail",
                                            detail="task does not belong to this device")
                         continue

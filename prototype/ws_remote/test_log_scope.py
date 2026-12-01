@@ -29,8 +29,8 @@ class TestLogScope(unittest.TestCase):
         self.admin, _ = US.create_user(self.db, "admin@x.com", "Str0ng!Pass2026", "admin")
         self.alice, _ = US.create_user(self.db, "alice@x.com", "Str0ng!Pass2026", "user")
         self.bob, _ = US.create_user(self.db, "bob@x.com", "Str0ng!Pass2026", "user")
-        self.alice_dev, _ = self.hub.create_device("alice-mac", "mac", self.alice["id"])
-        self.bob_dev, _ = self.hub.create_device("bob-win", "win", self.bob["id"])
+        self.alice_dev, self.alice_key = self.hub.create_device("alice-mac", "mac", self.alice["id"])
+        self.bob_dev, self.bob_key = self.hub.create_device("bob-win", "win", self.bob["id"])
 
         a = self.hub.audit
         a.log("login_success", actor="alice@x.com", ip="1.1.1.1")
@@ -139,6 +139,47 @@ class TestLogScope(unittest.TestCase):
         self.assertTrue(self.hub.set_task_state(
             task_id, "done", {"ok": True}, device_id=self.bob_dev))
         self.assertEqual(self.hub.get_task(task_id)["state"], "done")
+
+    def test_ws_foreign_result_rejected_without_dropping_connection(self):
+        """走真实 device_handler：越权 result 必须留痕，且不能把设备连接打断。
+
+        回归上一轮引入的 self.hub.audit 错误（Hub 内没有 hub 属性，异常被
+        device_handler 的 except Exception: pass 吞掉并导致连接关闭）。
+        """
+        task_id = self.hub.create_task(self.bob_dev, "exec", {}, self.bob["id"])
+
+        class FakeWS:
+            def __init__(self, messages):
+                self.messages = list(messages)
+                self.sent = []
+
+            async def recv(self):
+                return self.messages.pop(0)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self.messages:
+                    raise StopAsyncIteration
+                return self.messages.pop(0)
+
+            async def send(self, msg):
+                self.sent.append(msg)
+
+        ws = FakeWS([
+            json.dumps({"type": "auth", "device_id": self.alice_dev,
+                        "key": self.alice_key}),
+            json.dumps({"type": "result", "task_id": task_id, "ok": True}),
+            json.dumps({"type": "heartbeat", "info": {"marker": "processed"}}),
+        ])
+        asyncio.run(self.hub.device_handler(ws))
+
+        self.assertEqual(self.hub.get_task(task_id)["state"], "queued")
+        rows = self.hub.audit.query(scope=None, page_size=100)["rows"]
+        self.assertTrue(any(r["action"] == "task_result_rejected" for r in rows))
+        # 越权 result 后的心跳仍被消费，证明循环没有被异常提前打断
+        self.assertEqual(ws.messages, [])
 
 
 if __name__ == "__main__":
