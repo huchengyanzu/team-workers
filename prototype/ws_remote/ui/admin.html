@@ -104,7 +104,7 @@
           </div>
           <div class="card">
             <div class="card-head">
-              <div><h2 class="card-title">最近操作日志</h2><div class="card-sub">最新审计记录</div></div>
+              <div><h2 class="card-title">最近操作日志</h2><div class="card-sub" id="overview-log-scope">最新审计记录</div></div>
               <button class="btn btn-ghost btn-sm" id="goto-logs">查看全部 →</button>
             </div>
             <div class="inline-error hidden" id="overview-error" role="alert">
@@ -177,6 +177,7 @@
           <div class="card log-filters">
             <div class="card-head">
               <h2 class="card-title">筛选日志</h2>
+              <div class="card-sub" id="log-scope-hint"></div>
             </div>
             <div class="card-body">
               <div class="filters">
@@ -1145,6 +1146,14 @@
         currentUserId = (d && d.id != null) ? d.id : null;
         $('account-name').textContent = u + (currentRole === 'admin' ? ' · 管理员' : '');
         $('avatar').textContent = String(u).slice(0, 1).toUpperCase();
+        // 日志可见范围提示：后端已强制隔离，这里只做说明，不作为权限依据
+        var scopeText = currentRole === 'admin'
+          ? '管理员：可见全部日志'
+          : '仅可见你本人及你名下设备的日志';
+        var scopeHintOverview = $('overview-log-scope');
+        if (scopeHintOverview) scopeHintOverview.textContent = scopeText;
+        var scopeHintLogs = $('log-scope-hint');
+        if (scopeHintLogs) scopeHintLogs.textContent = scopeText;
         // 用户管理入口仅超管可见：超管主动显示，其余一律隐藏
         if (currentRole === 'admin') $('nav-users').classList.remove('hidden');
         else $('nav-users').classList.add('hidden');

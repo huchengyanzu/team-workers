@@ -10,6 +10,8 @@
 多用户权限：
   - 用户存 users 表（admin/user 两种角色），每个用户独立 control_token
   - 设备与任务带 owner_id；所有 API 按 owner 隔离，用户只能看/控自己的设备
+  - 审计日志按月分表且无 owner_id 列，按 actor（本人邮箱/本人设备 ID）与
+    target（本人设备 ID）隔离可见范围；管理员可看全量日志
   - 旧单管理员（settings 表）首次启动自动迁移为 users 表的 admin，现有设备归其所有
 
 公网安全口径：
@@ -313,7 +315,7 @@ class Hub:
             })
         return out
 
-    def overview(self, owner_id: int) -> dict:
+    def overview(self, owner_id: int, log_scope: dict | None = None) -> dict:
         devices = self.list_devices(owner_id)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         tasks = self._q(
@@ -324,7 +326,8 @@ class Hub:
             "devices_total": len(devices),
             "devices_online": sum(1 for d in devices if d["status"] == "online"),
             "tasks_today": tasks,
-            "last_logs": self.audit.query(page_size=8)["rows"],
+            # 概览上的最近日志同样受权限约束，不能把别人的操作暴露给普通用户
+            "last_logs": self.audit.query(page_size=8, scope=log_scope)["rows"],
         }
 
     def update_device_state(self, device_id: str, status: str, info: dict | None) -> None:
@@ -391,12 +394,19 @@ class Hub:
         )
         return task_id
 
-    def set_task_state(self, task_id: str, state: str, result: dict | None = None, error: str = "") -> None:
+    def set_task_state(self, task_id: str, state: str, result: dict | None = None,
+                       error: str = "", device_id: str | None = None) -> bool:
+        """更新任务状态；传 device_id 时先校验任务归属，防止设备回填他人任务结果。"""
+        if device_id is not None:
+            rows = self._q("SELECT device_id FROM tasks WHERE task_id=?", (task_id,))
+            if not rows or rows[0][0] != device_id:
+                return False
         result_json = json.dumps(result, ensure_ascii=False) if result is not None else ""
         self._x(
             "UPDATE tasks SET state=?, result_json=?, error=?, finished_at=? WHERE task_id=?",
             (state, result_json, error, now_iso(), task_id),
         )
+        return True
 
     def get_task(self, task_id: str) -> dict | None:
         rows = self._q(
@@ -453,7 +463,12 @@ class Hub:
                     result = {k: v for k, v in msg.items() if k not in ("type", "task_id")}
                     ok = result.get("ok", True)
                     state = "done" if ok else "failed"
-                    self.set_task_state(task_id, state, result=result)
+                    # 越权保护：设备只能回传自己任务的结果，不得篡改他人任务
+                    if not self.set_task_state(task_id, state, result=result, device_id=device_id):
+                        self.hub.audit.log("task_result_rejected", actor=device_id, ip="-",
+                                           target=str(task_id), result="fail",
+                                           detail="task does not belong to this device")
+                        continue
                     fut = self.pending.get(task_id)
                     if fut and not fut.done():
                         fut.set_result(result)
@@ -529,6 +544,17 @@ class HttpApi:
 
     def _require_admin(self, user: dict) -> bool:
         return user["role"] == "admin"
+
+    def _log_scope(self, user: dict) -> dict | None:
+        """日志可见范围：管理员看全部；普通用户只看自己 + 自己名下的设备。
+
+        日志表没有 owner_id 列，actor 存用户邮箱或设备 ID，target 常存设备 ID，
+        因此用「本人邮箱 + 本人设备 ID」同时匹配 actor 和 target 来界定归属。
+        """
+        if self._require_admin(user):
+            return None
+        device_ids = [d["device_id"] for d in self.hub.list_devices(user["id"])]
+        return {"actors": [user["username"], *device_ids], "targets": device_ids}
 
     def _static(self, name: str) -> Response:
         allowed = {"login.html", "admin.html", "theme.css", "favicon.png"}
@@ -752,7 +778,7 @@ class HttpApi:
             return self._static("admin.html")
 
         if method == "GET" and path == "/api/overview":
-            return json_resp(200, self.hub.overview(owner_id))
+            return json_resp(200, self.hub.overview(owner_id, self._log_scope(user)))
         if method == "GET" and path == "/api/devices":
             return json_resp(200, {"devices": self.hub.list_devices(owner_id)})
         if method == "POST" and path == "/api/admin/devices":
@@ -962,13 +988,14 @@ class HttpApi:
                     action=query.get("action", [""])[0],
                     result=result_filter,
                     page=page,
+                    scope=self._log_scope(user),
                 )
             except ValueError as exc:
                 return json_resp(400, {"error": str(exc)})
             return json_resp(200, rows)
         if method == "GET" and path == "/api/log-actions":
-            # 动作下拉候选：汇总所有日志表中出现过的 action（供前端 datalist 用）
-            actions = self.hub.audit.distinct_actions()
+            # 动作下拉候选：只汇总当前用户可见日志中的 action（供前端 datalist 用）
+            actions = self.hub.audit.distinct_actions(self._log_scope(user))
             return json_resp(200, {"actions": actions})
         return json_resp(404, {"error": "not found"})
 

@@ -317,6 +317,31 @@ class AuditLogger:
             )
 
     @staticmethod
+    def _scope_clause(scope: dict | None) -> tuple[str, list[str]]:
+        """把日志可见范围编译成 SQL 条件与参数。
+
+        scope=None 表示管理员，不过滤；普通用户传
+        {"actors": [...], "targets": [...]}，语义为
+        actor 命中 actors 或 target 命中 targets。
+        显式传了 scope 但两项都为空时返回恒假条件，避免误放开全库。
+        """
+        if scope is None:
+            return "", []
+        actors = list(dict.fromkeys(str(x) for x in (scope.get("actors") or [])))
+        targets = list(dict.fromkeys(str(x) for x in (scope.get("targets") or [])))
+        parts: list[str] = []
+        args: list[str] = []
+        if actors:
+            parts.append("actor IN (%s)" % ",".join("?" for _ in actors))
+            args.extend(actors)
+        if targets:
+            parts.append("target IN (%s)" % ",".join("?" for _ in targets))
+            args.extend(targets)
+        if not parts:
+            return "1=0", []
+        return "(" + " OR ".join(parts) + ")", args
+
+    @staticmethod
     def _day_bounds(day: str) -> tuple[str, str]:
         """把本地日期 YYYY-MM-DD（GMT+8）换算成 UTC 的 ts 字符串边界 [start, end)。
 
@@ -331,8 +356,11 @@ class AuditLogger:
 
     def query(self, month: str = "", actor: str = "", action: str = "",
               result: str = "", page: int = 1, page_size: int = 20,
-              day: str = "") -> dict:
-        """查询审计日志。day=YYYY-MM-DD 时按本地自然日精确过滤（可跨 UTC 月分表）。"""
+              day: str = "", scope: dict | None = None) -> dict:
+        """查询审计日志。day=YYYY-MM-DD 时按本地自然日精确过滤（可跨 UTC 月分表）。
+
+        scope=None 为管理员（全量）；普通用户须传可见范围，按 actor/target 过滤。
+        """
         day = (day or "").strip()
         if day and not _DAY_RE.fullmatch(day):
             raise ValueError("day must be YYYY-MM-DD")
@@ -347,6 +375,11 @@ class AuditLogger:
         if result:
             clauses.append("result = ?")
             args.append(result)
+        # 权限过滤必须落在 SQL 层，不能查完再在 Python 里裁，否则分页/总数都会泄露。
+        scope_clause, scope_args = self._scope_clause(scope)
+        if scope_clause:
+            clauses.append(scope_clause)
+            args.extend(scope_args)
 
         page = max(1, int(page))
         page_size = min(200, max(1, int(page_size)))
@@ -396,8 +429,13 @@ class AuditLogger:
             "pages": max(1, (total + page_size - 1) // page_size),
         }
 
-    def distinct_actions(self) -> list[str]:
-        """返回所有日志表中出现过的 action 去重列表（供筛选下拉用）。"""
+    def distinct_actions(self, scope: dict | None = None) -> list[str]:
+        """返回可见日志中出现过的 action 去重列表（供筛选下拉用）。
+
+        scope=None 为管理员（全量）；普通用户只看到自己及自己设备日志里的动作。
+        """
+        scope_clause, scope_args = self._scope_clause(scope)
+        where = (" WHERE " + scope_clause) if scope_clause else ""
         actions: set[str] = set()
         with sqlite3.connect(self.db_path) as c:
             names = [r[0] for r in c.execute(
@@ -406,7 +444,9 @@ class AuditLogger:
             for name in names:
                 if not self._TABLE_RE.fullmatch(name):
                     continue
-                for (a,) in c.execute(f"SELECT DISTINCT action FROM {name}").fetchall():
+                for (a,) in c.execute(
+                    f"SELECT DISTINCT action FROM {name}{where}", scope_args
+                ).fetchall():
                     if a:
                         actions.add(a)
         return sorted(actions)

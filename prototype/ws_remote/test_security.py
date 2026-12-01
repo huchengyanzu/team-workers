@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 from security import (
-    AuditLogger, CaptchaStore, LoginGuard, PasswordHasher, SessionStore,
+    AuditLogger, CaptchaStore, LoginGuard, PasswordHasher, SessionStore, current_month,
 )
 
 
@@ -93,8 +93,8 @@ class TestAuditLogger(unittest.TestCase):
         names = [r[0] for r in sqlite3.connect(self.db).execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         )]
-        self.assertIn("logs_202611", names)  # 按当前月份分表
-        rows = self.log.query(month="202611")
+        self.assertIn("logs_" + current_month(), names)  # 按当前月份分表
+        rows = self.log.query()
         self.assertEqual(rows["total"], 2)
         self.assertIn("login_success", [r["action"] for r in rows["rows"]])
 
@@ -102,7 +102,7 @@ class TestAuditLogger(unittest.TestCase):
         # 注入串只作为普通字符串参数，不破坏查询也不影响其他表
         attack = "x'; DROP TABLE devices; --"
         self.log.log("login_fail", actor=attack, ip=attack, result="fail")
-        rows = self.log.query(month="202611", actor=attack)
+        rows = self.log.query(actor=attack)
         self.assertEqual(rows["total"], 1)
         self.assertEqual(rows["rows"][0]["actor"], attack)
         with sqlite3.connect(self.db) as c:
