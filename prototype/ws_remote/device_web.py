@@ -18,6 +18,7 @@
   GET  /api/local/browse?path= -> 列子目录（供配置页选择器点选；无 path 返回候选根目录）
   GET  /api/local/autostart  -> {enabled, supported, platform}
   POST /api/local/autostart  -> {enabled: true/false} 开关开机自启动（CSRF 同 config）
+  POST /api/local/windesk    -> 打开本机测试窗口选择框（仅当前系统用户）
   POST /api/local/exit       -> 请求设备端进程优雅退出（CSRF 同 config）
 """
 
@@ -49,7 +50,7 @@ THIS_DIR = _resource_dir()
 UI_DIR = THIS_DIR / "ui"
 
 HTTP_REASON = {200: "OK", 400: "Bad Request", 403: "Forbidden",
-               404: "Not Found", 413: "Payload Too Large", 500: "Internal Server Error"}
+               404: "Not Found", 409: "Conflict", 413: "Payload Too Large", 500: "Internal Server Error"}
 MAX_BODY = 128 * 1024
 
 
@@ -115,6 +116,8 @@ class DeviceState:
     conn: object = None            # 当前 ws，配置变更时关闭以触发重连
     generation: int = 0            # 配置版本，供主循环感知变更
     shutdown: bool = False         # 用户在配置页点了“退出程序”
+
+    desk: object = None
 
     def public(self) -> dict:
         cfg = self.config
@@ -242,6 +245,17 @@ class DeviceWebApi:
                     self._json(writer, 403, {"error": "CSRF check failed"})
                     return
                 self._json(writer, 200, self._set_autostart(bool(body.get("enabled"))))
+                return
+            if method == "POST" and path == "/api/local/windesk":
+                if not self._origin_ok(headers) or headers.get("x-local-config") != "1":
+                    self._json(writer, 403, {"error": "CSRF check failed"})
+                    return
+                if (not self.state.desk or self.state.status != "online" or self.state.conn is None
+                        or self.state.config.get("policy_mode", "off") != "off" or self.state.config.get("host_root")):
+                    self._json(writer, 409, {"error": "请先连接 Windows 设备端"})
+                    return
+                result = self.state.desk.open_local()
+                self._json(writer, 200 if result.get("ok") else 409, result)
                 return
             if method == "POST" and path == "/api/local/exit":
                 if not self._origin_ok(headers) or headers.get("x-local-config") != "1":

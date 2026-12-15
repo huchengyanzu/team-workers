@@ -11,7 +11,7 @@ description: >
 # device-remote（远程设备控制）
 
 控制端 skill：经 hub 的 REST API 遥控已登记设备。不连真机、不读设备私钥、不部署服务端。
-脚本 `scripts/remote.py` 仅依赖 Python 3 标准库。
+常规命令只依赖 Python 3 标准库。需要在 Windows 上验证图形界面时，先读 [WinDesk 窗口验证](WINDESK.md)。仅在本机已共享测试窗口后按需获取图像或操作具名按钮，截图解密需要控制端安装 cryptography。不要将图形输入排队或自动重试。
 
 统一前缀：`python3 scripts/remote.py [--json] <子命令> ...`。`exec` / `pull` 的 `--json` 输出统一结构化回执；其它子命令保持原始 JSON。
 

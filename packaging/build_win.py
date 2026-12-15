@@ -89,6 +89,22 @@ cmd = [
     "--add-data", f"{SRC / 'ui' / 'theme.css'};ui",
 ]
 if sys.platform == "win32":
+    # Build locally against the desktop .NET Framework included with Windows.
+    framework = Path(os.environ["SystemRoot"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319"
+    helper = WS / "WinDesk.exe"
+    compiler = [
+        str(framework / "csc.exe"), "/nologo", "/platform:x64", "/codepage:65001", "/optimize+",
+        "/lib:" + str(framework / "WPF"),
+        "/r:System.dll,System.Core.dll,System.Drawing.dll,System.Windows.Forms.dll,System.Web.Extensions.dll",
+        "/r:WindowsBase.dll,UIAutomationClient.dll,UIAutomationTypes.dll",
+    ]
+    source = str(SRC / "WinDesk.cs")
+    checks = WS / "WinDeskChecks.exe"
+    subprocess.run([*compiler, "/main:WinDeskChecks", "/out:" + str(checks), source,
+                    str(BASE / "WinDeskChecks.cs")], check=True)
+    subprocess.run([str(checks)], check=True)
+    subprocess.run([*compiler, "/target:winexe", "/out:" + str(helper), source], check=True)
+    cmd += ["--add-binary", f"{helper};."]
     cmd += ["--add-binary", f"{libssl};.", "--add-binary", f"{libcrypto};.",
             "--add-binary", f"{libffi};."]
 cmd += [

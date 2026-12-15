@@ -44,6 +44,8 @@ if str(PROTOTYPE_DIR) not in sys.path:
 from exec_server import (Executor, McpServer, check_parent_directories, private_directory, private_path,
                          user_data_dir, windows_trusted_path, write_private_text)  # noqa: E402
 from device_health import sampler
+from windesk_protocol import TOOL
+from windesk import WinDesk
 from tw_version import VERSION
 from recipes import recipe_catalog, resolve_recipe
 from device_web import DeviceState, DeviceWebApi  # noqa: E402
@@ -53,7 +55,7 @@ from file_tools import FileTools  # noqa: E402
 from docker_policy import DockerPolicy  # noqa: E402
 
 
-def collect_info() -> dict:
+def collect_info(desk=None) -> dict:
     info = {
         "client_version": VERSION,
         "transfer_version": 1,
@@ -63,6 +65,8 @@ def collect_info() -> dict:
         "hostname": platform.node(),
         "python": platform.python_version(),
     }
+    if desk and desk.installed:
+        info["windesk"] = desk.info(info["execution"])
     info["cpu_count"] = os.cpu_count()
     health, info["dependencies"] = sampler.snapshot()
     info["health"] = health
@@ -71,17 +75,17 @@ def collect_info() -> dict:
     return info
 
 
-def heartbeat_info(cfg):
-    info = collect_info()
+def heartbeat_info(cfg, desk=None):
+    info = collect_info(desk) if desk else collect_info()
     if cfg.get("platform"):
         info["label"] = cfg["platform"]
     info["recipes"] = recipe_catalog(cfg)
     return info
 
 
-def build_server(allowlist: list[str] | None):
+def build_server(allowlist: list[str] | None, desk=None):
     executor = Executor(allowlist=allowlist)
-    return McpServer(executor)
+    return McpServer(executor, windesk=(TOOL, desk.request) if desk and desk.installed else None)
 
 
 async def run(state: DeviceState, once: bool = False) -> None:
@@ -98,11 +102,12 @@ async def run(state: DeviceState, once: bool = False) -> None:
             if once:
                 return
             continue
+        desk = state.desk if cfg.get("policy_mode", "off") == "off" and not cfg.get("host_root") else None
         gen_at_start = state.generation
         if server is None or generation != gen_at_start:
             if server is not None:
                 await asyncio.to_thread(server.executor.shutdown)
-            server = await asyncio.to_thread(build_server, cfg.get("allowlist"))
+            server = await asyncio.to_thread(build_server, cfg.get("allowlist"), desk)
             generation = gen_at_start
         files = FileTools(cfg.get("allowed_roots") or [], virtual_root=cfg.get("host_root"))
         policy_mode = cfg.get("policy_mode") or "off"
@@ -122,7 +127,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                     return
                 await asyncio.sleep(5)
                 continue
-        info = await asyncio.to_thread(heartbeat_info, cfg)
+        info = await asyncio.to_thread(heartbeat_info, cfg, desk)
         state.status = "connecting"
         try:
             # proxy=None：显式禁用系统代理。设备直连公网服务端，不走本机代理；
@@ -165,7 +170,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                             await asyncio.sleep(20)
                             try:
                                 await ws.send(json.dumps({
-                                    "type": "heartbeat", "info": await asyncio.to_thread(heartbeat_info, cfg),
+                                    "type": "heartbeat", "info": await asyncio.to_thread(heartbeat_info, cfg, desk),
                                 }, ensure_ascii=False))
                             except Exception:
                                 return
@@ -181,6 +186,10 @@ async def run(state: DeviceState, once: bool = False) -> None:
                             # 同时让策略按空参判红（exec 无 command），不降级 allow 绕过。
                             arguments = {}
 
+                        if tool == "windesk" and (not desk or not str(task_id).startswith("block-")):
+                            await ws.send(json.dumps({"type":"result", "task_id":task_id,
+                                                      "ok":False, "error":"WinDesk unavailable"}))
+                            return
                         if tool == "start_job" and "recipe" in arguments:
                             try:
                                 arguments = await asyncio.to_thread(resolve_recipe, cfg, arguments)
@@ -313,7 +322,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                             if not isinstance(msg, dict) or msg.get("type") != "command":
                                 continue
                             # Long foreground commands must not block cancellations or file transfers.
-                            if msg.get("tool") == "exec":
+                            if msg.get("tool") in ("exec", "windesk"):
                                 if len(active) >= 8:
                                     await ws.send(json.dumps({"type": "result", "task_id": msg.get("task_id"),
                                                               "ok": False, "error": "device busy"}))
@@ -324,6 +333,9 @@ async def run(state: DeviceState, once: bool = False) -> None:
                             else:
                                 await handle_command(msg)
                     finally:
+                        state.conn = None
+                        if desk:
+                            desk.close()
                         hb.cancel()
                         for work in active:
                             work.cancel()
@@ -420,7 +432,7 @@ def main() -> None:
     # utf-8-sig 容忍 Windows 记事本/PowerShell 保存的 BOM（否则 json.loads 报 Unexpected UTF-8 BOM）
     legacy = () if args.config or app_mode else (Path(_exe).parent, Path.cwd())
     config = load_config(cfg_path, legacy)
-    state = DeviceState(config=config, config_path=str(cfg_path),
+    state = DeviceState(desk=WinDesk(local_ui=not args.no_web), config=config, config_path=str(cfg_path),
                         last_change=time.time() if config else 0.0)
     web = None
     web_port = 0
@@ -438,7 +450,7 @@ def main() -> None:
                     continue
                 finally:
                     s.close()
-        web = DeviceWebApi(state, web_port, collect_info)
+        web = DeviceWebApi(state, web_port, lambda: collect_info(state.desk))
     try:
         async def _main():
             server = None

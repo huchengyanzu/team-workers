@@ -52,6 +52,8 @@ class Distribution(unittest.IsolatedAsyncioTestCase):
                         "scripts/folder_sync.py",
                         "scripts/folder_transport.py",
                         "scripts/work.py",
+                        "scripts/windesk_client.py",
+                        "WINDESK.md",
                     ]
                 },
             )

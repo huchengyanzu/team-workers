@@ -2,6 +2,8 @@
 
 [English](README_EN.md) · 简体中文
 
+0.4.0 的 Windows x64 设备端内置 [WinDesk 窗口验证](skill/device-remote/WINDESK.md)。本机选择测试窗口后可按需截图，允许交互后可操作具名按钮。
+
 0.3.0 新增[异步任务中心](skill/device-remote/WORK.md)、[增量目录同步](skill/device-remote/SYNC.md)和 [Windows 本机协助与诊断](docs/windows-assist.md)。登录后打开 `/work.html` 可查看队列和事件。
 
 通过 WebSocket 长连接，让 AI Agent 在受控设备上执行命令、读写文件、管理设备。

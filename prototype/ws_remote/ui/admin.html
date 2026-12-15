@@ -833,6 +833,8 @@
           field('Hub', hubVersion ? 'v' + hubVersion : '未上报'),
           field('平台 / 架构', [info.platform || d.platform, info.arch].filter(Boolean).join(' / ')),
           field('会话', sessionText(info.execution) || '—'),
+          field('WinDesk', info.windesk && info.windesk.installed
+            ? (info.windesk.interactive ? '已安装 · 需本机共享' : '已安装 · 需普通交互会话') : '未上报'),
           field('CPU 使用率', h.cpu_warming ? '等待采样' : pct(h.cpu_percent)),
           field('内存使用率', pct(h.memory_percent)),
           field('可用内存 / 总量', gb(h.memory_available_bytes) + ' / ' + gb(h.memory_total_bytes)),

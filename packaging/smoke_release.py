@@ -102,6 +102,10 @@ async def smoke(binary, archive, root):
                 await asyncio.sleep(0.1)
             if did not in hub.conns or hub.conns[did].info.get("client_version") != VERSION:
                 raise RuntimeError("client offline or unexpected build version")
+            if sys.platform == "win32":
+                code, result = await hub.windesk(did, {"op": "status"}, 1)
+                if code != 200 or not result.get("installed") or result.get("state") != "unavailable":
+                    raise RuntimeError("WinDesk must be installed but inactive in --no-web mode")
             args = ("batch", "sample", did, "--key", "smoke", "--artifact", str(sample))
             started = asyncio.get_running_loop().time()
             run = await work(*args)

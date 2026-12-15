@@ -2,6 +2,8 @@
 
 English · [简体中文](README.md)
 
+Version 0.4.0 bundles [WinDesk](skill/device-remote/WINDESK.md) in the Windows x64 client. A local user can share one foreground application for up to five minutes and optionally allow clicks on named buttons. Commands remain the default.
+
 Version 0.3.0 adds a workflow dashboard at `/work.html`, scheduled health checks, device-local build and test recipes, resumable directory sync and a Windows Quick Assist launcher. See the Chinese guides for [workflows](skill/device-remote/WORK.md), [directory sync](skill/device-remote/SYNC.md) and [Windows assistance](docs/windows-assist.md).
 
 A remote control platform built on persistent WebSocket connections. It lets AI agents

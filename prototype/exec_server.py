@@ -1092,8 +1092,9 @@ PROTOCOL_VERSION = "2024-11-05"
 
 
 class McpServer:
-    def __init__(self, executor: Executor):
+    def __init__(self, executor: Executor, *, windesk=None):
         self.executor = executor
+        self.windesk = windesk
 
     def dispatch(self, message: dict, *, caller="local") -> dict | None:
         """处理一条 JSON-RPC 消息；通知类消息返回 None（不回包）。"""
@@ -1113,7 +1114,10 @@ class McpServer:
         if method == "ping":
             return self._result(msg_id, {})
         if method == "tools/list":
-            return self._result(msg_id, {"tools": TOOL_DEFINITIONS})
+            tools = TOOL_DEFINITIONS
+            if self.windesk:
+                tools = [*tools, self.windesk[0]]
+            return self._result(msg_id, {"tools": tools})
         if method == "tools/call":
             return self._result(msg_id, self._call_tool(params, caller))
         if is_notification:
@@ -1129,7 +1133,9 @@ class McpServer:
         name = params.get("name")
         arguments = params.get("arguments") or {}
         try:
-            if name == "exec":
+            if name == "windesk" and self.windesk:
+                result = self.windesk[1](arguments)
+            elif name == "exec":
                 result = self.executor.exec_command(
                     arguments["command"], timeout=arguments.get("timeout"))
             elif name == "start_job":

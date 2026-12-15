@@ -49,6 +49,7 @@ from websockets.asyncio.server import serve as ws_serve
 
 from plans import Plans
 from tw_version import VERSION
+from windesk_protocol import valid as valid_windesk
 from workflows import Workflows
 from security import (
     AuditLogger, CaptchaStore, LoginGuard, PasswordHasher, SessionStore, ResetCodeGuard,
@@ -553,6 +554,19 @@ class Hub:
             return 400, {"error": "upgrade the device to use resumable transfers"}
         return await self._relay(conn, "transfer", arguments)
 
+    async def windesk(self, device_id, arguments, owner):
+        if not US.owns_device(self.db_path, owner, device_id):
+            return 404, {"error": "device not found"}
+        conn = self.conns.get(device_id)
+        if not conn or conn.owner_id != owner or time.time() - conn.last_seen > HEARTBEAT_TIMEOUT:
+            return 409, {"error": "device offline"}
+        cap = (conn.info or {}).get("windesk")
+        if not isinstance(cap, dict) or cap.get("version") != 1 or not cap.get("installed"):
+            return 409, {"error": "WinDesk requires a Windows device with the bundled helper"}
+        if arguments["op"] != "status" and not cap.get("interactive"):
+            return 409, {"error": "WinDesk requires an interactive desktop"}
+        return await self._relay(conn, "windesk", arguments)
+
     async def poll_job(self, device_id, owner, job_id):
         conn = self.conns.get(device_id)
         if not conn or conn.owner_id != owner or not US.owns_device(self.db_path, owner, device_id):
@@ -571,6 +585,8 @@ class Hub:
             result = await asyncio.wait_for(fut, timeout=75 if tool == "transfer" else 10)
             return 200, result
         except (OSError, asyncio.TimeoutError, ConnectionClosed):
+            if tool == "windesk":
+                return 503, {"error": "WinDesk interrupted, check state before proceeding"}
             return 503, {"error": "transfer interrupted, retry to resume"}
         finally:
             self.transfers.pop(request_id, None)
@@ -976,6 +992,18 @@ class HttpApi:
             if method == "POST":
                 audit("plan_decision", target=plan_id[:64], target_owner_id=owner_id,
                       result="ok" if status == 200 else "fail", detail=result.get("state", "rejected"))
+            return json_resp(status, result)
+        if method == "POST" and path == "/api/windesk":
+            if via != "token":
+                return json_resp(403, {"error": "control token required"})
+            device_id = body.get("device_id")
+            arguments = body.get("arguments")
+            if not isinstance(device_id, str) or len(device_id) > 128 or not valid_windesk(arguments):
+                return json_resp(400, {"error": "invalid WinDesk request"})
+            status, result = await self.hub.windesk(device_id, arguments, owner_id)
+            if arguments["op"] != "chunk" or not result.get("ok"):
+                audit("windesk", target=device_id, target_owner_id=owner_id,
+                      detail="op=" + arguments["op"], result="ok" if result.get("ok") else "fail")
             return json_resp(status, result)
         if method == "POST" and path == "/api/transfer":
             device_id = str(body.get("device_id", ""))[:128]

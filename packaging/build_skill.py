@@ -7,7 +7,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "skill" / "device-remote"
-FILES = ("README.md", "SKILL.md", "scripts/remote.py", "scripts/folder_sync.py", "SYNC.md", "WORK.md", "scripts/work.py")
+FILES = ("README.md", "SKILL.md", "scripts/remote.py", "scripts/folder_sync.py", "SYNC.md", "WORK.md", "scripts/work.py", "scripts/windesk_client.py", "WINDESK.md")
 
 
 def build(origin, out):

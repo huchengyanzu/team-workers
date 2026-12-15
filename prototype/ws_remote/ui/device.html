@@ -43,6 +43,7 @@
           <span class="switch"><input type="checkbox" id="autostart-toggle"><span class="switch-track"></span></span>
           <span>开机自启动</span>
         </label>
+        <button class="btn btn-ghost btn-sm" id="btn-windesk" style="display:none" type="button">共享测试窗口</button>
         <button class="btn btn-ghost btn-sm" id="btn-quit" type="button" title="关闭本机设备端进程">退出程序</button>
       </div>
     </div>
@@ -369,6 +370,9 @@
         var res = await api('/api/local/info');
         if (!res.ok) throw new Error('info');
         var d = res.data || {}, deps = d.dependencies || {}, execution = d.execution || {};
+        $('btn-windesk').style.display = d.windesk && d.windesk.installed ? '' : 'none';
+        $('btn-windesk').disabled = !(d.windesk && d.windesk.interactive);
+        $('btn-windesk').title = '需要在普通用户已解锁的桌面上选择一个测试窗口';
         $('client-version').textContent = '设备端 ' + (d.client_version ? 'v' + d.client_version : '版本未上报');
         renderResources(d);
         var box = $('host-info'); clear(box);
@@ -621,6 +625,13 @@
     $('custom-cmd').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); addCustom(); } });
     $('btn-save').addEventListener('click', save);
     $('autostart-toggle').addEventListener('change', function () { setAutostart(this.checked); });
+    $('btn-windesk').addEventListener('click', async function () {
+      try {
+        var res = await api('/api/local/windesk', {method:'POST'});
+        if (!res.ok) toast(res.data.error || '无法打开 WinDesk', 'err');
+        else toast('请在 WinDesk 中选择窗口并开始共享');
+      } catch (e) { toast('无法连接本机设备端', 'err'); }
+    });
     $('btn-quit').addEventListener('click', quitApp);
 
     // 文件访问范围

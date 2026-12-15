@@ -1406,6 +1406,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="输出统一 JSON 回执（也可放在子命令前）")
 
     _load_sibling("work").register(sub)
+    _load_sibling("windesk_client").register(sub)
     _load_sibling("folder_sync").register(sub)
     for op in ("upload", "download"):
         pf = sub.add_parser(op, help="分块传输、断点续传并校验 SHA-256")
@@ -1540,6 +1541,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             _load_sibling("work").run(args, argparse.Namespace(
                 request_json=request_json, RemoteError=RemoteError, cmd_transfer=cmd_transfer,
                 dump_json=dump_json))
+        elif args.cmd == "windesk":
+            _load_sibling("windesk_client").run(args, argparse.Namespace(
+                resolve_device=resolve_device, request_json=request_json, RemoteError=RemoteError,
+                _http_error=_http_error, dump_json=dump_json))
         elif args.cmd == "context":
             device = resolve_device(args.base, args.token, args.device_id)
             dump_json({"target": _device_target(device), "execution": (device.get("info") or {}).get("execution")})
