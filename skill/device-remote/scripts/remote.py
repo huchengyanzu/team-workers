@@ -267,7 +267,8 @@ def resolve_device(
         selected = by_name[0]
 
     if selected.get("status") != "online":
-        raise RemoteError("离线：设备 %s 当前离线" % selected["device_id"], kind="offline")
+        raise RemoteError("离线：设备 %s 当前离线，最后心跳 %s" % (
+            selected["device_id"], selected.get("last_seen") or "未知"), kind="offline")
     if selected.get("enabled") is not True:
         raise RemoteError("设备 %s 已被禁用，未下发任务" % selected["device_id"],
                           kind="permission_error")
@@ -563,6 +564,8 @@ def cmd_exec(args: argparse.Namespace) -> Dict[str, Any]:
             "tool": "exec",
             "arguments": {"command": command},
         }
+        if getattr(args, "ack_risk", False):
+            body["arguments"]["ack_risk"] = True
         if getattr(args, "timeout", None) is not None:
             body["arguments"]["timeout"] = args.timeout
         if getattr(args, "mode", "current") != "current":
@@ -608,14 +611,18 @@ def cmd_plan(args):
         path += "/" + args.plan_id
         if args.cmd == "decide":
             body = {"digest": args.digest, "decision": args.decision}
+            if args.only:
+                body["only"] = args.only
     while True:
         status, obj = request_json(args.base, "POST" if body is not None else "GET", path,
                                    args.token, body=body)
+        if status == 409:
+            raise RemoteError("计划冲突：" + _error_text(obj), kind="conflict")
         if status != 200:
             raise _http_error(status, obj)
         if obj["state"] != "running" or not getattr(args, "wait", False):
             dump_json(obj)
-            if obj["state"] == "finished" and any(r["state"] != "ok" for r in obj["results"]):
+            if obj["state"] == "finished" and any(r["state"] not in ("ok", "skipped") for r in obj["results"]):
                 raise SystemExit(1)
             return
         body = None
@@ -874,7 +881,7 @@ def cmd_file(args: argparse.Namespace) -> None:
         except OSError as exc:
             fail("读取本地文件失败：%s" % exc)
         arguments = {"path": args.path, "content_b64": content_b64,
-                     "overwrite": bool(args.overwrite)}
+                     "overwrite": bool(args.overwrite), "ack_risk": args.ack_risk}
     else:  # file_list
         arguments = {"path": args.path}
     body = {"device_id": args.device_id, "tool": args.file_op, "arguments": arguments}
@@ -1366,6 +1373,7 @@ def build_parser() -> argparse.ArgumentParser:
         plan.add_argument("plan_id")
         plan.add_argument("--wait", action="store_true")
         if op == "decide":
+            plan.add_argument("--only", action="append", metavar="DEVICE_ID", help="仅批准清单内指定设备，可重复")
             plan.add_argument("digest")
             plan.add_argument("decision", choices=("确认", "取消"))
 
@@ -1377,6 +1385,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--expect-hostname", default=None,
                         help="期望主机名，精确匹配 info.hostname，不匹配则拒发")
     p_exec.add_argument("--timeout", type=_timeout, help="设备执行时限（秒），不改变 HTTP 同步等待时限")
+    p_exec.add_argument("--ack-risk", action="store_true", help="转交本次已明确批准的操作范围")
     p_exec.add_argument("--wait", action="store_true", help="同步等待结束后按 task_id 续查")
     p_exec.add_argument("--mode", choices=("current", "normal", "admin", "desktop"), default="current")
     p_exec.add_argument("device_id", help="目标设备 ID 或唯一显示名")
@@ -1450,6 +1459,7 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("device_id"); pf.add_argument("path")
     pf.add_argument("--from", dest="local_file", required=True, help="本地源文件")
     pf.add_argument("--overwrite", action="store_true", help="显式确认覆盖已存在文件")
+    pf.add_argument("--ack-risk", action="store_true", help="转交本次已明确批准的写入范围")
     pf.set_defaults(file_op="file_write")
 
     pf = sub.add_parser("file-list", help="列设备目录：file-list <device_id> <path>")

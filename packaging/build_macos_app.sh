@@ -12,7 +12,7 @@ echo "=== 1/4 构建单文件设备端 ==="
 bash "$ROOT/packaging/build_device.sh" macos
 
 echo "=== 2/4 组装 .app bundle ==="
-rm -rf "$APP"
+if [[ -e "$APP" ]]; then mv "$APP" "$OUT/previous-$(date +%s)-$$.app"; fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$OUT/team-workers-device-mac" "$APP/Contents/MacOS/team-workers-device-mac"
 chmod +x "$APP/Contents/MacOS/team-workers-device-mac"
@@ -31,8 +31,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>team-workers Device</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict>
 </plist>
@@ -48,9 +48,9 @@ ditto --norsrc --noextattr --noacl "$APP" "$TMP_APP"
 xattr -cr "$TMP_APP" || true
 codesign --force --sign - "$TMP_APP"
 codesign --verify --verbose=2 "$TMP_APP"
-rm -rf "$APP"
+mv "$APP" "$TMP_ROOT/unsigned.app"
 ditto --norsrc --noextattr --noacl "$TMP_APP" "$APP"
-rm -rf "$TMP_ROOT"
+rm -r "$TMP_ROOT"
 
 echo "=== 4/4 校验 ==="
 codesign --verify --verbose=2 "$APP"

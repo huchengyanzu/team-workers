@@ -21,7 +21,7 @@
    - **设备 ID** 和 **私钥**：由服务端管理台创建设备时下发（只在创建时显示一次）
    - **显示名 / 平台**：随便填，平台会自动识别
    - **命令白名单**：点「全选」或按需勾选
-   - **文件访问范围**：默认「不限目录」——文件工具可读写这台机器上的任意路径（适合工作区多、无法逐一列举的机器）；写入仍需二次确认、单文件上限 8MB。若只想开放部分目录，选「仅指定目录」，再点「＋ 选择目录」逐层点选添加（不用手写路径）。
+   - **文件访问范围**：默认「不限目录」——文件工具可读写这台机器上的任意路径（适合工作区多、无法逐一列举的机器）；覆盖写入需明确授权，大文件请用新版 upload / download 分块校验和续传。若只想开放部分目录，选「仅指定目录」，再点「＋ 选择目录」逐层点选添加（不用手写路径）。
 4. 点「保存并连接」，状态卡显示「在线」即成功
 
 之后每次启动自动用保存的配置连服务端，断线自动重连。
@@ -81,8 +81,9 @@ app 的 Dock 图标正常显示；如 Dock 被系统设为自动隐藏，把鼠�
 
 ## skill 分发
 
-`dist/device-remote/`（和 `device-remote.zip`）是可分发的 agent skill。
-安装：复制到 `~/.workbuddy/skills/device-remote/` 等 skills 目录，设置 `REMOTE_SERVER` / `REMOTE_TOKEN` 后即可使用。
+在仓库根目录运行 `python3 packaging/build_skill.py --server https://hub.example.com`，将示例地址换成实际 Hub 的 HTTPS 地址。
+生成的 `packaging/dist/device-remote.zip` 只包含 `SKILL.md`、`README.md` 和 `scripts/remote.py`，不包含本地配置或令牌。
+将压缩包解压到 `~/.workbuddy/skills/` 等目录。首次使用请配置 `REMOTE_TOKEN`，升级时保留已有的 `scripts/config.local.json`。
 
 ## 自己重新打包（可选）
 

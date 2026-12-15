@@ -24,14 +24,13 @@ class Plans:
     def preview(self, owner, body):
         self.prune()
         live = [p for p in self.records.values() if p["state"] in ("pending", "running")]
-        if len(self.records) >= 256 or sum(p["owner"] == owner for p in live) >= 16:
+        if len(live) >= 256 or sum(p["owner"] == owner for p in live) >= 16:
             return 429, {"error": "too many pending plans"}
         items = body.get("items")
         if not isinstance(items, list) or not 1 <= len(items) <= 32:
-            return 400, {"error": "expected 1 to 32 devices"}
+            return 400, {"error": "expected 1 to 32 operations"}
         devices = {d["device_id"]: d for d in self.hub.list_devices(owner)}
         scope = []
-        seen = set()
         for row in items:
             if not isinstance(row, dict) or set(row) - {
                     "device_id", "hostname", "command", "timeout", "mode", "effect", "retries"}:
@@ -39,9 +38,6 @@ class Plans:
             did = row.get("device_id")
             if not isinstance(did, str) or did not in devices:
                 return 404, {"error": "device not found"}
-            if did in seen:
-                return 400, {"error": "only one operation per device per plan"}
-            seen.add(did)
             device = devices[did]
             hostname = device["info"].get("hostname")
             if not hostname or row.get("hostname", hostname) != hostname:
@@ -64,6 +60,10 @@ class Plans:
         digest = hashlib.sha256(content.encode()).hexdigest()
         record = dict(owner=owner, deadline=time.monotonic()+600, state="pending", digest=digest,
                       items=scope, plan_id=plan_id, results=[])
+        history = [key for key, p in self.records.items()
+                   if p["owner"] == owner and p["state"] in ("cancelled", "finished")]
+        for key in history[:-31]:
+            del self.records[key]
         self.records[plan_id] = record
         return 200, self.snapshot(record)
 
@@ -83,22 +83,46 @@ class Plans:
             return 200, self.snapshot(record)
         if record["state"] != "pending":
             return 409, {"error": "already decided"}
-        if set(decision) != {"digest", "decision"} or decision["digest"] != record["digest"]:
+        if set(decision) - {"digest", "decision", "only"} or decision.get("digest") != record["digest"]:
             return 400, {"error": "plan digest mismatch"}
-        if decision["decision"] == "取消":
+        selected = {row["device_id"] for row in record["items"]}
+        if "only" in decision:
+            only = decision["only"]
+            if (decision.get("decision") != "确认" or not isinstance(only, list) or not only
+                    or any(not isinstance(did, str) or did not in selected for did in only)):
+                return 400, {"error": "selection must be a nonempty subset of the previewed devices"}
+            selected = set(only)
+        if decision.get("decision") == "取消":
             record["state"] = "cancelled"
-        elif decision["decision"] == "确认":
+        elif decision.get("decision") == "确认":
             record["state"] = "running"
-            record["results"] = [dict(device_id=item["device_id"], state="queued", attempts=0)
-                                 for item in record["items"]]
+            # The consent deadline limits decisions, not time already-approved work spends in the queue.
+            record["results"] = [
+                dict(device_id=item["device_id"], index=i, attempts=0,
+                     state="queued" if item["device_id"] in selected else "skipped")
+                for i, item in enumerate(record["items"])
+            ]
             record["worker"] = asyncio.create_task(self._run(record))
         else:
             return 400, {"error": "expected 确认 or 取消"}
         return 200, self.snapshot(record)
 
     async def _run(self, record):
-        await asyncio.gather(*(self._dispatch(record, item, result)
-                               for item, result in zip(record["items"], record["results"])))
+        groups = {}
+        for item, result in zip(record["items"], record["results"]):
+            if result["state"] == "queued":
+                groups.setdefault(item["device_id"], []).append((item, result))
+
+        async def run_in_order(steps):
+            proceed = True
+            for item, result in steps:
+                if not proceed:
+                    result.update(state="blocked", error="previous step did not succeed")
+                    continue
+                await self._dispatch(record, item, result)
+                proceed = result["state"] == "ok"
+
+        await asyncio.gather(*(run_in_order(steps) for steps in groups.values()))
         record["state"] = "finished"
         record["deadline"] = time.monotonic() + 3600
 
@@ -106,12 +130,12 @@ class Plans:
         owner = record["owner"]
         did = item["device_id"]
         args = {k: item[k] for k in ("command", "timeout", "mode")}
+        # Only a submitted, digest-bound decision for this exact step acknowledges yellow risk.
+        # Device-local red confirmation is independent and cannot be satisfied by this flag.
+        args["ack_risk"] = True
         try:
             for attempt in range(item["retries"] + 1):
                 async with self.workers:
-                    if time.monotonic() >= record["deadline"]:
-                        result.update(state="expired")
-                        return
                     user = users.get_by_id(self.hub.db_path, owner)
                     if not user or not user["enabled"]:
                         result.update(state="denied")

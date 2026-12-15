@@ -115,6 +115,30 @@ class Operations(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await waiting)["exit_code"], 0)
         self.assertEqual(self.hub._q("select count(*) from tasks")[0][0], 2)
 
+    async def test_subset_and_order(self):
+        a, b = [d["device_id"] for d in self.hub.list_devices(1)]
+        path = self.root / "subset.json"
+        items = [dict(device_id=did, command=cmd, effect="test") for did, cmd in (
+            (a, ["echo", "first"]), (b, ["echo", "skip"]), (a, ["false"]), (a, ["echo", "blocked"]))]
+        path.write_text(json.dumps({"items": items}))
+        preview = await self.cli("plan", path)
+        args = ("decide", preview["plan_id"], preview["digest"], "确认")
+        await self.cli(*args, "--only", "other", code=1)
+        result = await self.cli(*args, "--only", a, "--wait", code=1)
+        self.assertEqual([r["state"] for r in result["results"]], ["ok", "skipped", "failed", "blocked"])
+        self.assertEqual(self.hub._q("select count(*) from tasks")[0][0], 2)
+
+    async def test_approval_survives_queue_delay(self):
+        plans = server.Plans(self.hub)
+        did = self.hub.list_devices(1)[0]["device_id"]
+        items = [dict(device_id=did, command=["echo", "test"], effect="one test")]
+        _, p = plans.preview(1, {"items": items})
+        pid = p["plan_id"]
+        plans.access(1, pid, {"digest": p["digest"], "decision": "确认"})
+        plans.records[pid]["deadline"] = time.monotonic() - 1
+        await plans.records[pid]["worker"]
+        self.assertEqual(plans.access(1, pid)[1]["summary"], {"ok": 1})
+
     async def test_scope_and_expiry(self):
         plans = server.Plans(self.hub)
         did = self.hub.list_devices(1)[0]["device_id"]

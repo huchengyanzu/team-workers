@@ -19,8 +19,11 @@ $admin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 if ($Mode -ne 'admin' -and $admin) {
     throw 'Open a non-elevated PowerShell to launch normal or desktop mode.'
 }
-if (Get-Process -Name 'team-workers-device-win' -ErrorAction SilentlyContinue) {
-    throw 'Close the existing device client before switching modes.'
+$session = (Get-Process -Id $PID).SessionId
+$existing = Get-Process -Name 'team-workers-device-win' -ErrorAction SilentlyContinue |
+    Where-Object { $_.SessionId -eq $session -and $_.Path -eq $exe }
+if ($existing) {
+    throw 'Close this device client in the current session before switching modes.'
 }
 $options = @{
     FilePath = $exe
@@ -30,9 +33,12 @@ $options = @{
 }
 if ($Mode -eq 'admin') {
     Write-Warning 'All permitted commands will run elevated until this client exits. Close it after maintenance.'
-    if ((Read-Host 'Type ADMIN to start this maintenance session') -cne 'ADMIN') { return }
     $options.ArgumentList += '--no-web'
-    if (-not $admin) { $options.Verb = 'RunAs' }
+    if (-not $admin) {
+        $options.Verb = 'RunAs'
+    } elseif ((Read-Host 'Type ADMIN to start this maintenance session') -cne 'ADMIN') {
+        return
+    }
 }
 $client = Start-Process @options
 Write-Host "Started $Mode client, process $($client.Id). Verify using remote.py context."

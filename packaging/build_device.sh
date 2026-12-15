@@ -21,16 +21,16 @@ cd "$SRC"
 # 单文件 + 内置执行内核/配置页；--add-data 源:目标（mac/linux 用 :）
 python3 -m PyInstaller --onefile --clean --noconfirm \
   --name "$NAME" \
-  --add-data "../exec_server.py:." \
-  --add-data "ui/device.html:ui" \
-  --add-data "ui/theme.css:ui" \
+  --add-data "$SRC/../exec_server.py:." \
+  --add-data "$SRC/ui/device.html:ui" \
+  --add-data "$SRC/ui/theme.css:ui" \
   --hidden-import websockets \
   --hidden-import exec_server \
   --hidden-import docker_policy \
   --hidden-import shlex --hidden-import locale --hidden-import signal \
   --hidden-import subprocess --hidden-import tempfile --hidden-import threading \
   --hidden-import uuid --hidden-import hmac --hidden-import http.server \
-  --distpath "$OUT" \
+  --specpath "$OUT" --workpath "$OUT/build" --distpath "$OUT" \
   device.py
 
 echo "=== 产物 ==="

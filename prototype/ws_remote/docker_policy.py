@@ -120,6 +120,8 @@ class DockerPolicy:
         token = uuid.uuid4().hex[:16]
         payload_hash = self._payload_hash(tool, arguments)
         expires = time.time() + TOKEN_TTL
+        now = time.time()
+        self._tokens = {key: pair for key, pair in self._tokens.items() if pair[1] > now}
         self._tokens[token] = (payload_hash, expires)
         text = self._command_text(arguments) or ""
         preview = "将对宿主执行高危命令: %s" % text[:120]

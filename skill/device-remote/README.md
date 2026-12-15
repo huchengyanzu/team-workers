@@ -140,7 +140,7 @@ python3 scripts/remote.py --json list
 ### 错误码提示
 
 - `401` → `auth_error`：控制 token 错误 → 检查 `REMOTE_TOKEN` / `--token`。
-- `403` → `permission_error`；`404` → `not_found`；`409` → `offline`，明确回「离线」并附设备 ID。
+- `403` → `permission_error`；`404` → `not_found`；`409` → `offline`，设备离线时附设备 ID。计划接口的 409 表示审批状态或设备身份冲突。
 - `400` → `rejected`；`429` → `rate_limited`；其它 HTTP 错误 → `http_error`。
 - 网络失败 → `connect_error`；传输/回执/执行超时 → `timeout`；缺字段或类型非法 → `protocol_error`。
 - 命令非零退出或设备返回 `ok=false` → `command_failed`，保留真实退出码（如有）。
@@ -151,7 +151,7 @@ python3 scripts/remote.py --json list
 下发命令前由 AI 判断风险等级：
 
 - 🟢 **绿**（读文件、查状态、列目录）：可直接执行。
-- 🟡 **黄**（覆盖/移动、写非登记目录）：执行前先告知用户并获得同意。
+- 🟡 **黄**（覆盖/移动、写非登记目录）：执行前确保范围和影响已获同意，已明确授权的同一操作无需重复确认。
 - 🔴 **红**（删除、关机、系统目录、不可逆批量）：**必须二次确认**——
   文案含操作对象+数量，只接受「确认」/「取消」精确回复，10 分钟超时按取消处理。
 
@@ -219,7 +219,7 @@ python3 remote.py exec --mode desktop dev-xxxx -- hostname
 
 `current` 保持原有行为。其余模式是执行前置条件。设备端每次执行前重新检查当前进程权限和会话。管理员实例仅满足 admin，普通实例满足 normal，已登录用户的非提权交互实例另可满足 desktop。Session 0 无法显示窗口。管理台设备列表也会显示会话信息。
 
-切换前退出当前设备端。在受控 Windows 本机的已登录桌面，将 `packaging/windows-launch.ps1` 与设备程序、`device.json` 放在同一私有目录，用 PowerShell 运行 `.\windows-launch.ps1 -Mode desktop`。需要维护时运行 `.\windows-launch.ps1 -Mode admin` 并在本机确认和批准 UAC。管理员实例关闭配置网页，获准命令在维护期间均有管理员权限。完成后退出该实例，用普通账户重新启动。启动器不修改登录设置或自启项。
+切换前退出当前设备端。在受控 Windows 本机的已登录桌面，将 `packaging/windows-launch.ps1` 与设备程序、`device.json` 放在同一私有目录，用 PowerShell 运行 `.\windows-launch.ps1 -Mode desktop`。需要维护时运行 `.\windows-launch.ps1 -Mode admin` 并在本机批准 UAC。若控制台已经提权，则仅在本机输入 ADMIN 确认一次。管理员实例关闭配置网页，获准命令在维护期间均有管理员权限。完成后退出该实例，用普通账户重新启动。启动器不修改登录设置或自启项。
 
 ### 多设备计划
 
@@ -235,7 +235,7 @@ python3 remote.py exec --mode desktop dev-xxxx -- hostname
 ```
 
 1. 运行 `python3 remote.py plan plan.json` 获取预览、计划 ID 和摘要。此阶段不执行命令。按设备展示主机名、命令、模式、影响和数量。
-2. 收到对完整清单的明确确认后，运行 `python3 remote.py decide PLAN_ID DIGEST 确认 --wait`。取消时将「确认」换成「取消」。缺少确认、摘要不符、跨账号访问、过期或重复提交都不会执行。
+2. 收到对完整清单的明确确认后，运行 `python3 remote.py decide PLAN_ID DIGEST 确认 --wait`。逐台确认时可重复使用 `--only dev-aaaa`，仅执行选中设备的全部步骤，其他设备标记为 skipped。取消整份计划时将「确认」换成「取消」。缺少确认、摘要不符、跨账号访问、过期或重复提交都不会执行。
 3. 使用 `python3 remote.py report PLAN_ID --wait` 续查。汇总包含每台设备的状态、尝试次数及 task_id，详细输出通过 `task TASK_ID` 获取。部分失败时 CLI 返回非零。
 
-每份计划最多 32 台设备，每台 1 条命令，并发上限为 4。预览有效期 10 分钟。批准后也会在下发前复核账号、设备归属和主机名。重试默认为 0，最多 2 次，仅限设备离线且尚未创建任务。已下发但结果未知时先按 task_id 核查。计划和汇总在单进程内存中保存，完成后可查询一小时。Hub 重启后旧审批失效，已下发任务保留在任务表。计划授权不替代设备本地策略或系统权限。
+每份计划最多 32 个步骤，最多并发下发 4 项。同台设备按清单顺序执行，前一步未成功时，后续步骤标记为 blocked。审批有效期 10 分钟，批准后的排队时间不占审批时限。批准后也会在下发前复核账号、设备归属和主机名。重试默认为 0，最多 2 次，仅限设备离线且尚未创建任务。已下发但结果未知时先按 task_id 核查。计划和汇总在单进程内存中保存，完成后最多保留一小时，每个账号保留最近 32 份历史记录。Hub 重启后旧审批失效，已下发任务保留在任务表。计划授权不替代设备本地策略或系统权限。

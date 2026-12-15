@@ -53,6 +53,7 @@ from docker_policy import DockerPolicy  # noqa: E402
 
 def collect_info() -> dict:
     info = {
+        "client_version": "0.2.0",
         "transfer_version": 1,
         "execution": execution_context(),
         "platform": platform.system(),
@@ -200,7 +201,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                         # 此处仅防御 check 将来实现回归返回空 dict 的情况）。
                         action = verdict.get("action") or "deny"
                         result = None
-                        if action == "deny":
+                        if action not in ("allow", "ack_required", "confirm_required"):
                             result = {"ok": False,
                                       "error": verdict.get("reason") or "策略拒绝",
                                       "error_code": "policy_denied"}
@@ -211,8 +212,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                                       "confirm_token": verdict.get("confirm_token"),
                                       "preview": verdict.get("preview"),
                                       "expires_at": verdict.get("expires_at")}
-                        elif action == "ack_required" and arguments.get("ack_risk") is not True:
-                            # yellow 且未确认风险：跳过执行（带 ack_risk=true 时 check 已返回 allow）
+                        elif action == "ack_required":
                             result = {"ok": False, "error_code": "ack_required",
                                       "error": verdict.get("reason") or "需确认风险"}
 
