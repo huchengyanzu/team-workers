@@ -28,6 +28,8 @@ config.local.json 形如 {"server":"https://hub.example.com","token":"<token>"}�
 from __future__ import annotations
 
 import argparse
+import importlib.util
+from functools import lru_cache
 import hashlib
 import re
 import stat
@@ -768,7 +770,7 @@ def _sha(stream, length=None):
     return h.hexdigest()
 
 
-def cmd_transfer(args):
+def cmd_transfer(args, *, emit=True):
     device = resolve_device(args.base, args.token, args.device_id, args.expect_hostname)
     target = _device_target(device)
     started = time.monotonic()
@@ -863,8 +865,11 @@ def cmd_transfer(args):
             part.unlink()
     if not args.json and not args.quiet:
         print(file=sys.stderr)
-    dump_json({"ok": True, "target": target, "path": args.path, "size": size,
-               "sha256": digest, "resumed_bytes": resumed, "elapsed_ms": int((time.monotonic()-started)*1000)})
+    receipt = {"ok": True, "target": target, "path": args.path, "size": size,
+               "sha256": digest, "resumed_bytes": resumed, "elapsed_ms": int((time.monotonic()-started)*1000)}
+    if emit:
+        dump_json(receipt)
+    return receipt
 
 
 def cmd_file(args: argparse.Namespace) -> None:
@@ -1288,7 +1293,6 @@ def cmd_pull(args: argparse.Namespace) -> Dict[str, Any]:
 
 def cmd_register(args: argparse.Namespace) -> None:
     """注册第一步：请求服务端向邮箱发送验证码（无需控制 token）。"""
-    import os
     status, obj = request_json(args.base, "POST", "/api/register/send-code",
                                "", body={"email": args.email})
     if args.json:
@@ -1315,9 +1319,7 @@ def cmd_register_confirm(args: argparse.Namespace) -> None:
     # 保存 token 到脚本同目录配置（与 myclaw 免参调用一致），权限仅本人可读
     cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.local.json")
     try:
-        existing = _load_local_config()
         cfg = {"server": args.base, "token": token}
-        # 若已有其它配置且用户传了 --keep-server 之类，这里简单覆盖（注册即绑定新身份）
         with open(cfg_path, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh, ensure_ascii=False, indent=2)
         try:
@@ -1339,6 +1341,15 @@ def cmd_register_confirm(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 # 参数解析与入口
 # ---------------------------------------------------------------------------
+@lru_cache(maxsize=None)
+def _load_sibling(name):
+    """Resolve bundled commands next to this file, including importlib-based launchers."""
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构建控制端 CLI 参数解析器。"""
     parser = argparse.ArgumentParser(
@@ -1394,6 +1405,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="输出统一 JSON 回执（也可放在子命令前）")
 
+    _load_sibling("work").register(sub)
+    _load_sibling("folder_sync").register(sub)
     for op in ("upload", "download"):
         pf = sub.add_parser(op, help="分块传输、断点续传并校验 SHA-256")
         pf.add_argument("device_id")
@@ -1523,6 +1536,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             cmd_register_confirm(args)
         elif args.cmd in ("plan", "decide", "report"):
             cmd_plan(args)
+        elif args.cmd == "work":
+            _load_sibling("work").run(args, argparse.Namespace(
+                request_json=request_json, RemoteError=RemoteError, cmd_transfer=cmd_transfer,
+                dump_json=dump_json))
         elif args.cmd == "context":
             device = resolve_device(args.base, args.token, args.device_id)
             dump_json({"target": _device_target(device), "execution": (device.get("info") or {}).get("execution")})
@@ -1530,6 +1547,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             cmd_list(args)
         elif args.cmd == "exec":
             cmd_exec(args)
+        elif args.cmd in ("diff", "sync"):
+            _load_sibling("folder_sync").run(args, argparse.Namespace(
+                resolve_device=resolve_device, _device_target=_device_target,
+                request_json=request_json, _http_error=_http_error, dump_json=dump_json))
         elif args.cmd in ("upload", "download"):
             cmd_transfer(args)
         elif args.cmd == "pull":

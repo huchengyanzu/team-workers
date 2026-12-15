@@ -10,7 +10,7 @@
 # 目录可自定义
 sudo mkdir -p /opt/team-workers/data /opt/team-workers/ui/downloads /opt/team-workers/deploy
 sudo cp -a prototype/ws_remote/. /opt/team-workers/
-sudo cp packaging/windows-{setup,launch}.ps1 /opt/team-workers/ui/downloads/
+sudo cp packaging/windows-{setup,launch,assist}.ps1 /opt/team-workers/ui/downloads/
 sudo cp deploy/team-workers.service /opt/team-workers/deploy/
 sudo cp requirements.txt /opt/team-workers/
 cd /opt/team-workers
@@ -74,3 +74,9 @@ sudo systemctl enable --now team-workers.service
 - `ADMIN_PASSWORD` 与控制 token 分离，均只放在 `.env`（600），不入库。
 - 首次登录后建议在管理台立即修改管理员口令；怀疑泄露时轮换控制 token。
 - 设备私钥只在创建/重置时显示一次，不落盘、不入日志。
+
+## 0.3.0 工作流升级
+
+先备份 SQLite 数据库，再同步完整 `prototype/ws_remote/`、`requirements.txt` 与三个 Windows 脚本。保留原有环境变量、数据库和下载文件。新模块包括 `tw_version.py`、`workflows.py`、`recipes.py`、`device_health.py` 及 `ui/work.html`。配置反向代理时同时放行登录后的 `/work.html` 和 `/api/work` 路由。每个 SQLite 数据库只运行一个 Hub 实例。
+
+首次启动自动增加 workflow_runs 和 workflow_events 两张表。升级顺序为 Hub、目标设备、完整 Skill 包。先用测试账号执行 [双机巡检](../skill/device-remote/WORK.md)，确认版本、任务回执、事件和恢复，再安排正式任务。升级客户端前等待活动任务退出。回滚前取消未下发的计划，避免后续升级再次调度旧任务。

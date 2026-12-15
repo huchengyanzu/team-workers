@@ -489,7 +489,7 @@ class AuditLogger:
 
     def months(self) -> list[str]:
         """返回已有日志表对应的月份列表（新→旧）。"""
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             names = [r[0] for r in c.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'logs_%'"
             ).fetchall()]
@@ -500,7 +500,7 @@ class AuditLogger:
         if not _MONTH_RE.fullmatch(month):
             raise ValueError("month must be YYYYMM")
         count = 0
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             for name in [r[0] for r in c.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'logs_%'"
             ).fetchall()]:

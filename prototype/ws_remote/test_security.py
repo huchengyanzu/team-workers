@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -90,9 +91,10 @@ class TestAuditLogger(unittest.TestCase):
     def test_monthly_table_and_query(self):
         self.log.log("login_success", actor="admin", ip="1.2.3.4")
         self.log.log("login_fail", actor="admin", ip="1.2.3.4", result="fail")
-        names = [r[0] for r in sqlite3.connect(self.db).execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )]
+        with closing(sqlite3.connect(self.db)) as c:
+            names = [r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )]
         self.assertIn("logs_" + current_month(), names)  # 按当前月份分表
         rows = self.log.query()
         self.assertEqual(rows["total"], 2)
@@ -105,11 +107,12 @@ class TestAuditLogger(unittest.TestCase):
         rows = self.log.query(actor=attack)
         self.assertEqual(rows["total"], 1)
         self.assertEqual(rows["rows"][0]["actor"], attack)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("CREATE TABLE IF NOT EXISTS devices(id TEXT)")
-        names = [r[0] for r in sqlite3.connect(self.db).execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )]
+        with closing(sqlite3.connect(self.db)) as c:
+            names = [r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )]
         self.assertIn("devices", names)  # 表未被删除
 
     def test_invalid_month_rejected(self):

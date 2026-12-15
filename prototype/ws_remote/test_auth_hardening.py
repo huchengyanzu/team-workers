@@ -168,6 +168,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 hub = object.__new__(server.Hub)
                 hub.conns = {}
                 hub.transfers = {}
+                hub.workflows = Mock()
                 hub.device_by_key = Mock(return_value={"device_id": "d", "platform": ""})
                 hub.audit = Mock()
                 hub.update_device_state = Mock()

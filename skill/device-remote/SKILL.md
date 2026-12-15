@@ -50,6 +50,8 @@ python3 scripts/remote.py register-confirm user@example.com <6位验证码> 'Str
 | 命令 | 用法 | 要点 |
 |---|---|---|
 | `list` | `list` | 设备 ID/名称/平台/状态/心跳；在线只看 status |
+| `work` | `work batch health dev-a dev-b --key 本次编号` | 持久异步任务、定时巡检、依赖和事件，见 [WORK.md](WORK.md) |
+| `diff` / `sync` | `diff SOURCE DEST [--from DEV] [--to DEV] [--include REL]` | 先比较再按需同步，不删除目标独有文件，见 [SYNC.md](SYNC.md) |
 | `exec` | `exec [--expect-hostname HOST] <设备ID或名称> -- <命令> [参数...]` | `--` 后为设备命令；统一回执含 stdout/退出码/双耗时；超时返回 task_id；失败非零退出 |
 | `context` | `context dev-xxxx` | 查看账号、权限、会话和当前支持的模式 |
 | `upload` / `download` | `upload dev-xxxx 远端文件 本地文件` | 大文件首选，下载参数顺序相同。支持进度、校验、断点续传 |
@@ -69,6 +71,8 @@ python3 scripts/remote.py register-confirm user@example.com <6位验证码> 'Str
 | `register` / `register-confirm` | 见上 | 邮箱注册 |
 
 `exec` 走设备命令白名单；`file-*` 是设备端原生文件原语，不受 exec 白名单限制，支持二进制与分块传输。
+
+用户要求提交即返回时，优先用 `work submit` 或 `work batch` 执行已授权的登记模板。收到编号即报告已提交、设备范围与查询方式，不能把已提交当成已完成。重复提交使用原 key。需要异步执行单条在线命令时用 `start` 并保存 job_id。仅在要求等待时加 `--wait` 或持续跟踪。不要把任务编号当成下次唤醒会话的承诺。
 
 长命令可用 `exec --timeout 120 --wait dev-xxxx -- 命令`。HTTP 等待到期后只按原 task_id 续查，不自动重发。Windows 可加 `--mode normal|admin|desktop` 限定实际执行环境，不满足时会拒绝。大文件传输中断后重复同一条传输命令。覆盖目标或放弃续传进度须先确认。详见同目录 README.md。
 

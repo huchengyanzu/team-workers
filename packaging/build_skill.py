@@ -7,7 +7,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "skill" / "device-remote"
-FILES = ("README.md", "SKILL.md", "scripts/remote.py")
+FILES = ("README.md", "SKILL.md", "scripts/remote.py", "scripts/folder_sync.py", "SYNC.md", "WORK.md", "scripts/work.py")
 
 
 def build(origin, out):
@@ -22,19 +22,23 @@ def build(origin, out):
     with ZipFile(out, "w", ZIP_DEFLATED) as archive:
         for name in FILES:
             text = (SOURCE / name).read_text(encoding="utf-8")
-            if name.endswith(".py"):
+            if name == "scripts/remote.py":
                 marker = 'DEFAULT_BASE = ""'
                 if text.count(marker) != 1:
                     raise ValueError("missing or ambiguous server default")
                 text = text.replace(marker, f'DEFAULT_BASE = "{base}"')
+            if name.endswith(".py"):
                 compile(text, name, "exec")
             text = text.replace("hub.example.com", parts.netloc)
             archive.writestr("device-remote/" + name, text)
+        archive.writestr("device-remote/scripts/folder_transport.py",
+                         (ROOT / "prototype/ws_remote/transfer.py").read_bytes())
     print(out)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True)
+    parser.add_argument("--output", type=Path, default=ROOT / "packaging" / "dist" / "device-remote.zip")
     args = parser.parse_args()
-    build(args.server, ROOT / "packaging" / "dist" / "device-remote.zip")
+    build(args.server, args.output)

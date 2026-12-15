@@ -7,7 +7,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends coreutils docker.io \
  && rm -rf /var/lib/apt/lists/*
 
-# 与三端唯一的第三方依赖保持一致；锁定版本便于 amd64 / arm64 复现
+# 与三端的第三方依赖保持一致；锁定版本便于 amd64 / arm64 复现
 COPY requirements.txt /tmp/team-workers-requirements.txt
 RUN pip install --no-cache-dir -r /tmp/team-workers-requirements.txt
 

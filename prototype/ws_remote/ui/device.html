@@ -38,7 +38,7 @@
         <span class="brand-name">team-<b>workers</b></span>
       </div>
       <div class="row gap-2" style="align-items:center;flex-wrap:wrap">
-        <span class="badge badge-brand badge-plain">设备端 · 免登录</span>
+        <span class="badge badge-brand badge-plain" id="client-version">设备端</span>
         <label class="switch-row" id="autostart-label" title="登录系统后自动启动设备端（后台运行，不自动弹浏览器）">
           <span class="switch"><input type="checkbox" id="autostart-toggle"><span class="switch-track"></span></span>
           <span>开机自启动</span>
@@ -59,6 +59,8 @@
           </div>
           <span class="badge" id="status-badge">—</span>
         </div>
+        <div class="card-sub" id="sample-status" style="margin:var(--sp-5) 0 var(--sp-3)">正在读取资源用量…</div>
+        <dl class="kv-grid" id="resource-info"></dl>
       </div>
       <div class="card card-pad">
         <div class="card-sub" style="margin-bottom:var(--sp-3)">本机信息</div>
@@ -344,15 +346,46 @@
       if (ua.indexOf('linux') >= 0) return 'linux';
       return '';
     }
+    var infoPending = false, platformDetected = false;
+    function renderResources(d) {
+      var h = d.health || {}, box = $('resource-info');
+      function pct(v) { return Number.isFinite(v) ? v + '%' : '—'; }
+      function rate(v) { return Number.isFinite(v) ? (v / 1024).toFixed(1) + ' KiB/s' : h.network_warming ? '等待采样' : '—'; }
+      function gib(v) { return Number.isFinite(v) ? (v / 1073741824).toFixed(1) + ' GiB' : '—'; }
+      clear(box);
+      $('sample-status').textContent = !d.health ? '未收到资源数据' : h.psutil === false ? '缺少 psutil，部分指标不可用'
+        : '本机资源 · ' + new Date(h.sampled_at * 1000).toLocaleTimeString();
+      box.appendChild(kv('CPU 使用率', h.cpu_warming ? '等待采样' : pct(h.cpu_percent)));
+      box.appendChild(kv('内存使用率', pct(h.memory_percent)));
+      box.appendChild(kv('可用内存', gib(h.memory_available_bytes)));
+      box.appendChild(kv('可用磁盘', Number.isFinite(d.disk_free_gb) ? d.disk_free_gb + ' GiB' : '—'));
+      box.appendChild(kv('接收速率', rate(h.rx_bytes_sec)));
+      box.appendChild(kv('发送速率', rate(h.tx_bytes_sec)));
+    }
     async function loadInfo() {
+      if (infoPending) return;
+      infoPending = true;
       try {
-        var res = await api('/api/local/info'); var d = res.data || {};
+        var res = await api('/api/local/info');
+        if (!res.ok) throw new Error('info');
+        var d = res.data || {}, deps = d.dependencies || {}, execution = d.execution || {};
+        $('client-version').textContent = '设备端 ' + (d.client_version ? 'v' + d.client_version : '版本未上报');
+        renderResources(d);
         var box = $('host-info'); clear(box);
         box.appendChild(kv('主机名', d.hostname));
         box.appendChild(kv('平台 / 架构', (d.platform || '—') + ' / ' + (d.arch || '—')));
-        box.appendChild(kv('Python', d.python));
-        box.appendChild(kv('CPU 核心', d.cpu_count));
-        box.appendChild(kv('可用磁盘', (d.disk_free_gb != null ? d.disk_free_gb + ' GB' : '—')));
+        box.appendChild(kv('内置 Python', d.python));
+        box.appendChild(kv('CPU 逻辑核心', d.cpu_count));
+        if (execution.session_id != null) {
+          var level = execution.elevated === true ? '管理员' : execution.elevated === false ? '普通用户' : '未知';
+          box.appendChild(kv('会话', (execution.interactive ? '桌面 ' : '非交互 ') + execution.session_id));
+          box.appendChild(kv('运行权限', level));
+        }
+        box.appendChild(kv('PATH 中可用', Object.keys(deps).filter(function (k) { return deps[k] === true; }).join('、') || '—'));
+        box.appendChild(kv('PATH 中未找到', Object.keys(deps).filter(function (k) { return deps[k] === false; }).join('、') || '—'));
+        // 周期刷新只更新状态，不重置正在编辑的表单。
+        if (platformDetected) return;
+        platformDetected = true;
         // 平台自动检测：仅当用户未选择时填入
         var inferred = d.platform ? String(d.platform).toLowerCase() : detectPlatform();
         if (inferred && !$('platform').value) {
@@ -362,10 +395,11 @@
           $('detect-hint').textContent = '已根据本机信息自动识别平台';
         }
         // Windows 平台切到 Windows 常用命令集并刷新勾选区，避免全选写入一堆跑不了的 POSIX 命令
-        var isWin = (inferred.indexOf('win') >= 0);
+        var isWin = inferred.indexOf('win') === 0;
         COMMON = isWin ? COMMON_WIN.slice() : COMMON_POSIX.slice();
         if (typeof renderCommon === 'function') renderCommon();
-      } catch (e) { /* 信息展示失败不影响配置 */ }
+      } catch (e) { $('sample-status').textContent = '无法刷新资源数据'; }
+      finally { infoPending = false; }
     }
 
     /* ---------- 配置读取 ---------- */
@@ -611,6 +645,7 @@
     loadAutostart();
     refreshStatus();
     setInterval(refreshStatus, 2500);
+    setInterval(function () { if (!document.hidden) loadInfo(); }, 10000);
   })();
   </script>
 </body>

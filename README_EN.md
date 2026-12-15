@@ -2,6 +2,8 @@
 
 English · [简体中文](README.md)
 
+Version 0.3.0 adds a workflow dashboard at `/work.html`, scheduled health checks, device-local build and test recipes, resumable directory sync and a Windows Quick Assist launcher. See the Chinese guides for [workflows](skill/device-remote/WORK.md), [directory sync](skill/device-remote/SYNC.md) and [Windows assistance](docs/windows-assist.md).
+
 A remote control platform built on persistent WebSocket connections. It lets AI agents
 run commands, read/write files and manage devices on controlled machines. The repository
 includes the server, web admin console, device clients for three platforms, an agent skill

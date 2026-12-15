@@ -15,6 +15,7 @@
 """
 from pathlib import Path
 import os
+import runpy
 import subprocess
 import sys
 
@@ -22,7 +23,7 @@ BASE = Path(__file__).resolve().parent
 ROOT = BASE.parent
 SRC = ROOT / "prototype" / "ws_remote"
 OUT = BASE / "dist"
-WS = BASE / "ws_remote_tmp"
+WS = OUT / "build-win"
 
 # ---- 强制使用 anaconda python（TLS 栈正确）----
 CONDA = Path(os.environ.get("CONDA_PYTHON", str(Path.home() / "anaconda3" / "python.exe")))
@@ -57,9 +58,32 @@ if sys.platform == "win32" and (not libssl.exists() or not libcrypto.exists()):
 if sys.platform == "win32" and not libffi.exists():
     raise SystemExit("找不到 ctypes 依赖 DLL：%s" % libffi)
 
+# 与使用中的客户端版本保持一致。第四段记录同一产品版本的打包序号。
+release = runpy.run_path(str(SRC / "tw_version.py"))
+version = release["VERSION"]
+components = (*map(int, version.split(".")), release["BUILD_NUMBER"])
+if len(components) != 4 or any(not 0 <= n <= 65535 for n in components):
+    raise ValueError("Invalid Windows version")
+version_file = WS / "version.txt"
+version_file.write_text(f"""VSVersionInfo(
+  ffi=FixedFileInfo(filevers={components}, prodvers={components}),
+  kids=[
+    StringFileInfo([StringTable("040904b0", [
+      StringStruct("FileDescription", "team-workers Device"),
+      StringStruct("FileVersion", "{version}"),
+      StringStruct("ProductName", "team-workers"),
+      StringStruct("ProductVersion", "{version}"),
+      StringStruct("OriginalFilename", "team-workers-device-win.exe")
+    ])]),
+    VarFileInfo([VarStruct("Translation", [1033, 1200])])
+  ]
+)
+""", encoding="utf-8")
+
 cmd = [
     sys.executable, "-m", "PyInstaller", "--onefile", "--clean", "--noconfirm",
     "--name", "team-workers-device-win",
+    "--version-file", str(version_file),
     "--add-data", f"{exec_server};.",
     "--add-data", f"{SRC / 'ui' / 'device.html'};ui",
     "--add-data", f"{SRC / 'ui' / 'theme.css'};ui",

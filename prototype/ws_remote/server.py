@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hmac
 import ipaddress
 import json
 import os
@@ -49,6 +48,8 @@ from websockets.exceptions import ConnectionClosed
 from websockets.asyncio.server import serve as ws_serve
 
 from plans import Plans
+from tw_version import VERSION
+from workflows import Workflows
 from security import (
     AuditLogger, CaptchaStore, LoginGuard, PasswordHasher, SessionStore, ResetCodeGuard,
 )
@@ -223,6 +224,7 @@ class Hub:
         self.pending: dict[str, asyncio.Future] = {}
         self.audit = AuditLogger(db_path)
         self._init_db()
+        self.workflows = Workflows(self)
 
     # ---------- 存储 ----------
     def _init_db(self) -> None:
@@ -352,6 +354,9 @@ class Hub:
         }
 
     def update_device_state(self, device_id: str, status: str, info: dict | None) -> None:
+        if info is None and status == "offline":
+            self._x("UPDATE devices SET status='offline' WHERE device_id=?", (device_id,))
+            return
         info_json = json.dumps(info or {}, ensure_ascii=False)
         self._x(
             "UPDATE devices SET status=?, info_json=?, last_seen=? WHERE device_id=?",
@@ -446,6 +451,7 @@ class Hub:
         if conn is not None:
             asyncio.create_task(conn.ws.close(code=code, reason=reason))
             self.update_device_state(device_id, "offline", None)
+            self.workflows.presence(conn, "offline")
             self.audit.log("device_offline", actor=device_id, ip="-", target=device_id,
                            actor_id=0, target_owner_id=conn.owner_id)
 
@@ -475,6 +481,7 @@ class Hub:
             self.update_device_state(device_id, "online", info)
             self.audit.log("device_online", actor=device_id, ip="-", target=device_id,
                            detail="platform=%s" % platform, actor_id=0, target_owner_id=conn.owner_id)
+            self.workflows.presence(conn, "online")
             await ws.send(json.dumps({"type": "auth_ack", "ok": True, "device_id": device_id}))
 
             async for raw in ws:
@@ -530,6 +537,7 @@ class Hub:
             if conn is not None and self.conns.get(device_id) is conn:
                 del self.conns[device_id]
                 self.update_device_state(device_id, "offline", None)
+                self.workflows.presence(conn, "offline")
                 self.audit.log("device_offline", actor=device_id, ip="-", target=device_id,
                                actor_id=0, target_owner_id=conn.owner_id)
 
@@ -543,6 +551,15 @@ class Hub:
             return 409, {"error": "device offline"}
         if (conn.info or {}).get("transfer_version") != 1:
             return 400, {"error": "upgrade the device to use resumable transfers"}
+        return await self._relay(conn, "transfer", arguments)
+
+    async def poll_job(self, device_id, owner, job_id):
+        conn = self.conns.get(device_id)
+        if not conn or conn.owner_id != owner or not US.owns_device(self.db_path, owner, device_id):
+            return 409, {"error": "device unavailable"}
+        return await self._relay(conn, "query_job", {"job_id": job_id})
+
+    async def _relay(self, conn, tool, arguments):
         if sum(item[0] is conn for item in self.transfers.values()) >= 4:
             return 429, {"error": "too many transfers"}
         request_id = new_id("block")
@@ -550,8 +567,8 @@ class Hub:
         self.transfers[request_id] = (conn, fut)
         try:
             await conn.ws.send(json.dumps({"type": "command", "task_id": request_id,
-                                           "tool": "transfer", "arguments": arguments}, ensure_ascii=False))
-            result = await asyncio.wait_for(fut, timeout=75)
+                                           "tool": tool, "arguments": arguments}, ensure_ascii=False))
+            result = await asyncio.wait_for(fut, timeout=75 if tool == "transfer" else 10)
             return 200, result
         except (OSError, asyncio.TimeoutError, ConnectionClosed):
             return 503, {"error": "transfer interrupted, retry to resume"}
@@ -644,7 +661,7 @@ class HttpApi:
         return None if self._require_admin(user) else {"user_id": user["id"]}
 
     def _static(self, name: str) -> Response:
-        allowed = {"login.html", "admin.html", "theme.css", "favicon.png"}
+        allowed = {"login.html", "admin.html", "work.html", "theme.css", "favicon.png"}
         if name not in allowed:
             return json_resp(404, {"error": "not found"})
         path = UI_DIR / name
@@ -663,7 +680,7 @@ class HttpApi:
     _DOWNLOADS = {
         "team-workers-device-win.exe", "team-workers-device-mac", "team-workers-device-linux",
         "team-workers-device-linux-desktop.zip",
-        "team-workers-device.app.zip", "device-remote.zip", "windows-setup.ps1", "windows-launch.ps1",
+        "team-workers-device.app.zip", "device-remote.zip", "windows-setup.ps1", "windows-launch.ps1", "windows-assist.ps1",
     }
 
     def _download(self, name: str) -> Response:
@@ -866,14 +883,24 @@ class HttpApi:
         if method == "GET" and path == "/api/session":
             return json_resp(200, {"username": actor, "email": user["username"],
                                    "id": user["id"], "role": user["role"],
-                                   "via": via})
+                                   "via": via, "hub_version": VERSION})
+        if method == "GET" and path == "/work.html":
+            return self._static("work.html")
+        if path == "/api/work" or path.startswith("/api/work/"):
+            if method == "POST" and via == "session" and headers.get("x-work-request") != "1":
+                return json_resp(403, {"error": "missing work request header"})
+            status, result = self.hub.workflows.route(owner_id, method, path, query, body)
+            if method == "POST":
+                audit("workflow", target=result.get("id", "-"), target_owner_id=owner_id,
+                      result="ok" if status == 200 else "fail", detail=path[:100])
+            return json_resp(status, result)
         if method == "GET" and path == "/admin.html":
             return self._static("admin.html")
 
         if method == "GET" and path == "/api/overview":
             return json_resp(200, self.hub.overview(owner_id, self._log_scope(user)))
         if method == "GET" and path == "/api/devices":
-            return json_resp(200, {"devices": self.hub.list_devices(owner_id)})
+            return json_resp(200, {"devices": self.hub.list_devices(owner_id), "hub_version": VERSION})
         if method == "POST" and path == "/api/admin/devices":
             name = str(body.get("display_name", "")).strip()[:128]
             if not name:
@@ -954,10 +981,10 @@ class HttpApi:
             device_id = str(body.get("device_id", ""))[:128]
             arguments = body.get("arguments")
             if not isinstance(arguments, dict) or arguments.get("op") not in (
-                    "stat", "read", "begin", "append", "commit"):
+                    "stat", "read", "begin", "append", "commit", "scan", "mkdir"):
                 return json_resp(400, {"error": "invalid transfer operation"})
             status, result = await self.hub.transfer(device_id, arguments, owner_id)
-            if arguments["op"] in ("stat", "begin", "commit") or not result.get("ok"):
+            if arguments["op"] in ("stat", "begin", "commit", "scan", "mkdir") or not result.get("ok"):
                 audit("file_transfer", target=device_id, target_owner_id=owner_id,
                       detail="op=" + arguments["op"], result="ok" if result.get("ok") else "fail")
             return json_resp(status, result)
@@ -1277,7 +1304,11 @@ async def serve(args) -> None:
         print("WEB  http://%s:%d/login.html" % (args.host, args.http_port), flush=True)
         print("管理员口令和控制令牌请通过安全渠道交付。", flush=True)
         async with http_server:
-            await asyncio.Future()
+            hub.workflows.start()
+            try:
+                await asyncio.Future()
+            finally:
+                await hub.workflows.close()
 
 
 def main() -> None:

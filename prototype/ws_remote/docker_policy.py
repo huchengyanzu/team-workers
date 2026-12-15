@@ -89,7 +89,7 @@ class DockerPolicy:
     def _classify(self, tool: str, arguments: dict) -> str:
         """确定性静态分级：green / yellow / red。"""
         if tool == "transfer":
-            return "green" if arguments.get("op") in ("read", "stat") else "yellow"
+            return "green" if arguments.get("op") in ("read", "stat", "scan") else "yellow"
         if tool in ("file_read", "file_list"):
             return "green"
         if tool == "file_write":

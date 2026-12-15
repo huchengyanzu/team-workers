@@ -26,7 +26,6 @@ import json
 import webbrowser
 import os
 import platform
-import shutil
 import subprocess
 import sys
 import time
@@ -44,6 +43,9 @@ if str(PROTOTYPE_DIR) not in sys.path:
     sys.path.insert(0, str(PROTOTYPE_DIR))
 from exec_server import (Executor, McpServer, check_parent_directories, private_directory, private_path,
                          user_data_dir, windows_trusted_path, write_private_text)  # noqa: E402
+from device_health import sampler
+from tw_version import VERSION
+from recipes import recipe_catalog, resolve_recipe
 from device_web import DeviceState, DeviceWebApi  # noqa: E402
 from transfer import transfer
 from execution_context import execution_context, mode_error
@@ -53,7 +55,7 @@ from docker_policy import DockerPolicy  # noqa: E402
 
 def collect_info() -> dict:
     info = {
-        "client_version": "0.2.0",
+        "client_version": VERSION,
         "transfer_version": 1,
         "execution": execution_context(),
         "platform": platform.system(),
@@ -61,14 +63,19 @@ def collect_info() -> dict:
         "hostname": platform.node(),
         "python": platform.python_version(),
     }
-    try:
-        info["cpu_count"] = os.cpu_count()
-    except Exception:
-        pass
-    try:
-        info["disk_free_gb"] = round(shutil.disk_usage(".").free / 1024**3, 1)
-    except Exception:
-        pass
+    info["cpu_count"] = os.cpu_count()
+    health, info["dependencies"] = sampler.snapshot()
+    info["health"] = health
+    if "disk_free_bytes" in health:
+        info["disk_free_gb"] = round(health["disk_free_bytes"] / 1024**3, 1)
+    return info
+
+
+def heartbeat_info(cfg):
+    info = collect_info()
+    if cfg.get("platform"):
+        info["label"] = cfg["platform"]
+    info["recipes"] = recipe_catalog(cfg)
     return info
 
 
@@ -115,9 +122,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                     return
                 await asyncio.sleep(5)
                 continue
-        info = collect_info()
-        if cfg.get("platform"):
-            info["label"] = cfg["platform"]
+        info = await asyncio.to_thread(heartbeat_info, cfg)
         state.status = "connecting"
         try:
             # proxy=None：显式禁用系统代理。设备直连公网服务端，不走本机代理；
@@ -160,7 +165,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                             await asyncio.sleep(20)
                             try:
                                 await ws.send(json.dumps({
-                                    "type": "heartbeat", "info": collect_info(),
+                                    "type": "heartbeat", "info": await asyncio.to_thread(heartbeat_info, cfg),
                                 }, ensure_ascii=False))
                             except Exception:
                                 return
@@ -175,6 +180,14 @@ async def run(state: DeviceState, once: bool = False) -> None:
                             # 畸形帧归一化为 {}：避免 .get 抛异常打断主循环；
                             # 同时让策略按空参判红（exec 无 command），不降级 allow 绕过。
                             arguments = {}
+
+                        if tool == "start_job" and "recipe" in arguments:
+                            try:
+                                arguments = await asyncio.to_thread(resolve_recipe, cfg, arguments)
+                            except (OSError, ValueError, TypeError):
+                                await ws.send(json.dumps({"type": "result", "task_id": task_id,
+                                    "ok": False, "error": "本地任务模板已变更或校验失败"}))
+                                return
 
                         # ---- 设备端本地策略钩子（服务端无感；容器端异常 fail-closed）----
                         # 容器节点持有宿主 root，策略不可用时宁可拒绝/要求确认也不能放行：
@@ -381,6 +394,7 @@ def main() -> None:
     default_config = resolve_default_config(_exe, app_mode)
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--version", action="version", version="team-workers-device " + VERSION)
     ap.add_argument("--config", default=None, help="设备配置文件路径")
     ap.add_argument("--once", action="store_true", help="只连接一次，断开即退出（测试用）")
     ap.add_argument("--web-port", type=int, default=0,

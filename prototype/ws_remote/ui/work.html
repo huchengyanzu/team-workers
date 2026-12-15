@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>任务中心 · team-workers</title>
+  <link rel="icon" href="favicon.png">
+  <link rel="stylesheet" href="theme.css">
+  <style>
+    [hidden]{display:none!important}
+    header{background:var(--c-ink);color:#fff}
+    .frame{max-width:1360px;margin:auto;padding:0 28px}
+    header .frame{min-height:64px;padding-block:12px}
+    header a{color:#bae6fd}
+    header a:hover{text-decoration:underline}
+    header strong{font-size:17px;letter-spacing:-.4px}
+    header strong span{color:#7dd3fc}
+    header small{margin-left:12px;color:var(--c-ink-text)}
+    main.frame{padding-block:26px 56px}
+    h1{font-size:25px;letter-spacing:-.5px}
+    h2{font-size:16px}
+    h3{font-size:14px}
+    small,.caption{font-size:12px;color:var(--c-text-2)}
+    .intro{margin-bottom:20px}
+    .board{display:grid;grid-template-columns:minmax(310px,360px) minmax(0,1fr);gap:20px;align-items:start}
+    .stack{display:grid;gap:18px;min-width:0;grid-template-columns:minmax(0,1fr)}
+    .card-head,.card-body{padding:16px 20px}
+    .card-head{flex-wrap:wrap;gap:10px}
+    .notice{margin-bottom:16px;overflow-wrap:anywhere}
+    fieldset{border:0;margin:0;padding:0;min-inline-size:0}
+    .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+    .input:disabled{opacity:.55;background:var(--c-surface-2)}
+    .device-list{max-height:260px;overflow:auto;border:1px solid var(--c-border);border-radius:var(--r-md)}
+    .device-list label{padding:10px 12px}
+    .device-list label+label,.run+.run,.entry+.entry,.step+.step{border-top:1px solid var(--c-border)}
+    .device-list label:has(:checked){background:var(--c-brand-soft)}
+    .device-list input{flex:none}
+    .device-list small,.run small,.step small{display:block;margin-top:3px}
+    .title,.step,.entry,.caption,#feedback{overflow-wrap:anywhere}
+    .badge{white-space:nowrap;flex:none}
+    .empty{padding:22px 16px;color:var(--c-text-2);text-align:center;font-size:13px}
+    .tools{display:flex;gap:8px;flex-wrap:wrap;flex:1 1 250px;justify-content:flex-end}
+    .tools input{max-width:230px;flex:1 1 125px;min-width:0}
+    .tools select{width:auto}
+    .tools>*{min-height:34px;padding-block:5px;font-size:13px}
+    .scroll{max-height:310px;overflow:auto;scrollbar-gutter:stable}
+    .run{display:grid;grid-template-columns:minmax(0,1fr) auto 100px auto;align-items:center;gap:18px;
+      width:100%;padding:13px 20px;border:0;text-align:left;background:transparent}
+    .run:hover{background:var(--c-surface-2)}
+    .run[aria-pressed=true]{background:var(--c-brand-soft);box-shadow:inset 3px 0 var(--c-brand)}
+    .run:focus-visible{outline-offset:-3px}
+    .run .truncate{display:block}
+    .progress{font-size:12px;font-variant-numeric:tabular-nums;color:var(--c-text-2)}
+    progress{display:block;width:100%;height:6px;margin-top:4px;accent-color:var(--c-brand)}
+    .step{padding:14px 0}
+    .step:last-child{padding-bottom:0}
+    pre{margin:8px 0 0;background:var(--c-ink);color:#dbeafe;padding:14px 16px;border-radius:var(--r-sm);
+      white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto;font:12px/1.65 var(--font-mono)}
+    details{margin-top:10px}
+    summary{cursor:pointer;color:var(--c-brand-2);font-size:13px}
+    .entry{display:flex;align-items:baseline;gap:12px;padding:10px 20px;font-size:13px}
+    time{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12px;color:var(--c-text-2)}
+    .error{color:var(--c-danger)}
+    .success{color:var(--c-success)}
+    @media(max-width:950px){.run{grid-template-columns:minmax(0,1fr) auto;gap:6px 15px}.run .progress{grid-column:1}.run time{text-align:right}}
+    @media(max-width:760px){.frame{padding-inline:14px}.board{grid-template-columns:minmax(0,1fr)}.card-body,.card-head,.run,.entry{padding-inline:14px}.tools input{max-width:100%}.intro .btn{flex:1}.intro>div:last-child{width:100%}header small{display:none}}
+  </style>
+</head>
+<body>
+<header><div class="frame row-between">
+  <div><strong>team-<span>workers</span></strong><small id="version"></small></div>
+  <a href="admin.html">← 返回管理台</a>
+</div></header>
+<main class="frame">
+  <div class="intro row-between wrap">
+    <div><h1>任务中心</h1><div class="caption" id="status" role="status">正在连接 Hub…</div></div>
+    <div class="row"><button class="btn btn-ghost" id="notify">开启桌面通知</button><button class="btn btn-ghost" id="refresh">刷新</button></div>
+  </div>
+  <div id="connection" class="notice notice-warning" role="alert" hidden></div>
+  <div class="board">
+    <section class="card">
+      <div class="card-head"><h2>新建任务</h2><span class="badge badge-brand badge-plain">后台执行</span></div>
+      <form id="form" class="card-body col">
+        <fieldset class="col gap-4" id="config">
+          <label class="field"><span class="label">任务模板</span>
+            <select id="recipe" class="select"><option value="health">设备健康巡检</option></select>
+            <small id="explain">巡检读取设备最近一次上报的健康数据。</small>
+          </label>
+          <details id="thresholds">
+            <summary>巡检告警阈值（可选）</summary>
+            <div class="fields" style="margin-block:10px">
+              <label class="field"><span class="label">最低剩余磁盘（GB）</span><input class="input" type="number" id="min_disk_gb" min="0" max="10000000" placeholder="不限"></label>
+              <label class="field"><span class="label">内存使用上限（%）</span><input class="input" type="number" id="max_memory_percent" min="0" max="100" placeholder="不限"></label>
+              <label class="field"><span class="label">CPU 使用上限（%）</span><input class="input" type="number" id="max_cpu_percent" min="0" max="100" placeholder="不限"></label>
+            </div>
+            <small>超过阈值或无法获取所选指标时，巡检将标记为失败。</small>
+          </details>
+          <div class="field">
+            <div class="row-between"><span class="label" id="selected">选择设备</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="selectAll">全选可用设备</button></div>
+            <div id="devices" class="device-list" role="group" aria-labelledby="selected"></div>
+            <small>离线设备上线后接收任务，默认最多等待 24 小时。</small>
+          </div>
+          <label class="field"><span class="label">任务名称（可选）</span><input class="input" id="name" maxlength="100" placeholder="默认使用模板名"></label>
+          <div class="fields">
+            <label class="field"><span class="label">延迟启动（秒）</span><input class="input" type="number" id="delay" min="0" max="31536000" required value="0"></label>
+            <label class="field"><span class="label">执行轮数</span><input class="input" type="number" id="count" min="1" max="365" required value="1"></label>
+            <label class="field"><span class="label">轮次间隔（秒）</span><input class="input" type="number" id="interval" min="60" max="31536000" required value="60" disabled></label>
+            <label class="field"><span class="label">失败重试次数</span><input class="input" type="number" id="retries" min="0" max="3" required value="0"></label>
+          </div>
+          <small id="schedule"></small>
+        </fieldset>
+        <button class="btn btn-primary btn-block" id="submit" disabled>提交任务</button>
+        <button id="edit" type="button" class="btn btn-ghost" hidden>放弃重试，编辑新任务</button>
+        <div id="feedback" role="status" class="caption">提交成功后可关闭页面，稍后回来查看结果。</div>
+      </form>
+    </section>
+    <div class="stack">
+      <section class="card">
+        <div class="card-head">
+          <div><h2>最近任务</h2><small id="totals">最多显示 100 条</small></div>
+          <div class="tools">
+            <input type="search" class="input" id="search" aria-label="搜索任务名称或编号" placeholder="搜索名称或编号">
+            <select class="select" id="filter" aria-label="筛选任务状态">
+              <option value="">全部状态</option><option value="live">未完成</option><option value="waiting">等待中</option>
+              <option value="running">执行中</option><option value="ok">成功</option><option value="failed">失败</option>
+              <option value="unknown">结果未知</option><option value="cancelled">已取消</option>
+            </select>
+          </div>
+        </div>
+        <div id="runs" class="scroll"><div class="empty">正在读取任务…</div></div>
+      </section>
+      <section class="card" id="inspector">
+        <div class="card-head"><h2>任务详情</h2><button class="btn btn-danger btn-sm" id="cancel" hidden>取消任务</button></div>
+        <div id="detail" class="card-body"><div class="empty">选择任务查看步骤、输出与历史轮次。</div></div>
+        <div id="actionError" role="alert" class="error card-body" hidden></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h2>事件动态</h2><small id="noticeHint">仅在页面打开时接收通知</small></div>
+        <div class="scroll" id="events"><div class="empty">正在读取事件…</div></div>
+      </section>
+    </div>
+  </div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const node = (tag, cls, text) => {
+  const element = document.createElement(tag);
+  if (cls) element.className = cls;
+  if (text != null) element.textContent = text;
+  return element;
+};
+const text = (id, msg) => { $(id).textContent = msg; };
+function alertAt(id, msg) {
+  $(id).hidden = !msg;
+  text(id, msg);
+}
+const stamp = value => new Date(value * 1000).toLocaleString('zh-CN', {
+  month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false
+});
+const labels = new Map(Object.entries({
+  waiting:'等待中', busy:'设备繁忙', running:'执行中', cancelling:'取消中', cancelled:'已取消',
+  offline:'离线', online:'在线', retry:'等待重试', ok:'成功', failed:'失败', unknown:'结果未知',
+  blocked:'已阻止', skipped:'已跳过', timeout:'超时', submitted:'已提交', sending:'下发中', progress:'进度更新'
+}));
+const metrics = ['min_disk_gb','max_memory_percent','max_cpu_percent'];
+const active = state => ['waiting','running','cancelling'].includes(state);
+function badge(state) {
+  let style = '';
+  if (state === 'ok' || state === 'online') style = 'badge-success';
+  if (['running','sending','submitted'].includes(state)) style = 'badge-brand';
+  if (['waiting','busy','retry','unknown','offline'].includes(state)) style = 'badge-warning';
+  if (['blocked','failed','timeout'].includes(state)) style = 'badge-danger';
+  return node('span','badge ' + style, labels.get(state) || state);
+}
+function reason(error) {
+  const known = {
+    'device missing or disabled':'设备不存在或已停用，请重新选择。',
+    'too many active workflows':'待处理任务已满，请稍后重试。',
+    'device has not declared this recipe repeatable':'所选模板不支持重复执行。',
+    'request key reused with different data':'提交编号冲突，请核对已有任务。',
+    'queue deadline exceeded':'排队已超时', 'device lost job state':'设备已丢失任务状态',
+    'recipe changed':'设备模板已变化', 'device disabled or identity changed':'设备已停用或身份发生变化',
+    'submission unconfirmed':'未能确认启动结果，请先核查再决定是否重新运行。'
+  };
+  if (Object.hasOwn(known,error)) return known[error];
+  if (String(error).startsWith('unknown or changed recipe')) return '模板已更新，请刷新并重新选择设备。';
+  return String(error || '请求失败，请稍后重试。');
+}
+async function api(path, body) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 15000);
+  try {
+    const options = {credentials:'same-origin', cache:'no-store', signal:abort.signal};
+    if (body) Object.assign(options, {method:'POST', body:JSON.stringify(body),
+      headers:{'Content-Type':'application/json','X-Work-Request':'1'}});
+    const res = await fetch('api/' + path, options);
+    if (res.status === 401) { location.replace('login.html'); throw new Error('登录已过期'); }
+    const data = await res.json();
+    if (!res.ok) throw Object.assign(new Error(reason(data.error)), {status:res.status});
+    return data;
+  } catch (err) {
+    if (err.status) throw err;
+    throw new Error('未收到 Hub 回执，请检查网络。');
+  } finally { clearTimeout(timer); }
+}
+
+let devices = [], runs = [], selection = new Map(), current = '', detail = null;
+let submitting = false, pending = null, cancelling = '', cursor = 0, events = [], caughtUp = false;
+let notices = false, refreshing = false, timer, lastDevices = '', lastRuns = '';
+const deviceName = id => devices.find(d => d.device_id === id)?.display_name || id;
+function spec(device, name) {
+  if (!device.enabled) return null;
+  if (name === 'health') return {digest:'health-v1',repeatable:true,version:'1'};
+  const recipes = device.info?.recipes;
+  if (!recipes || !Object.hasOwn(recipes, name)) return null;
+  const found = recipes[name];
+  return /^[a-f0-9]{64}$/.test(found?.digest) ? found : null;
+}
+function catalog() {
+  const before = selection.size;
+  const names = new Set(['health']);
+  for (const device of devices) {
+    for (const name of Object.keys(device.info?.recipes || {})) {
+      if (/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name) && spec(device,name)) names.add(name);
+    }
+  }
+  const previous = $('recipe').value;
+  const options = Array.from(names, name => {
+    const opt = node('option','',name === 'health' ? '设备健康巡检' : name);
+    opt.value = name;
+    return opt;
+  });
+  $('recipe').replaceChildren(...options);
+  if (names.has(previous)) $('recipe').value = previous;
+  else selection.clear();
+  drawDevices();
+  if (selection.size < before) feedback('设备或模板已变化，请重新核对已选设备。',true);
+}
+function drawDevices() {
+  const recipe = $('recipe').value;
+  text('explain', recipe === 'health' ? '读取设备最近上报的健康数据。其他模板需先在设备端登记。'
+    : '每台设备执行本机登记的版本。选择前请核对模板版本与摘要。');
+  const rows = [];
+  for (const device of devices) {
+    const id = device.device_id, info = spec(device,recipe);
+    if (selection.has(id) && selection.get(id) !== info?.digest) selection.delete(id);
+    const row = node('label','checkbox-row');
+    const input = node('input');
+    input.type = 'checkbox';
+    input.disabled = !info;
+    input.checked = selection.has(id);
+    input.onchange = () => {
+      if (input.checked) selection.set(id,info.digest);
+      else selection.delete(id);
+      updateForm();
+    };
+    const desc = node('span','grow title',device.display_name);
+    desc.append(node('small','mono',id));
+    if (info && recipe !== 'health') {
+      const ver = node('small','mono','v' + info.version + ' · ' + info.digest.slice(0,12));
+      ver.title = info.digest;
+      desc.append(ver);
+    }
+    row.append(input,desc,badge(!device.enabled ? '已停用' : !info ? '未登记' : device.status));
+    rows.push(row);
+  }
+  for (const id of selection.keys()) if (!devices.some(d => d.device_id === id)) selection.delete(id);
+  $('devices').replaceChildren(...(rows.length ? rows : [node('div','empty','暂无设备，请先在管理台添加。')]));
+  updateForm();
+}
+function updateForm() {
+  const recipe = $('recipe').value;
+  $('thresholds').hidden = recipe !== 'health';
+  for (const key of metrics) $(key).disabled = recipe !== 'health';
+  const available = devices.filter(d => spec(d,recipe));
+  const repeat = available.every(d => !selection.has(d.device_id) || spec(d,recipe).repeatable === true);
+  for (const id of ['count','retries']) $(id).disabled = !repeat;
+  if (!repeat) { $('count').value = '1'; $('retries').value = '0'; }
+  $('interval').disabled = Number($('count').value) < 2;
+  text('schedule',!repeat ? '所选模板只允许执行一次。' :
+    $('interval').disabled ? '延迟 0 秒表示立即排队。' : '每轮完成后开始计时，最短间隔 60 秒。');
+  text('selected','选择设备 · 已选 ' + selection.size + ' / 32');
+  $('selectAll').disabled = !available.length;
+  text('selectAll',selection.size ? '清空选择' : '全选可用设备');
+  $('config').disabled = submitting || !!pending;
+  $('submit').disabled = submitting || (!pending && (!selection.size || selection.size > 32));
+  text('submit', submitting ? '正在提交…' : pending ? '用原编号重试' : selection.size > 32 ? '每次最多选择 32 台' : '提交任务');
+  $('edit').hidden = !pending || submitting;
+}
+function makePayload() {
+  if (!selection.size || selection.size > 32) throw new Error('请勾选 1 到 32 台设备。');
+  const recipe = $('recipe').value;
+  const key = 'web-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
+  const steps = Array.from(selection, ([device_id,digest],i) => ({
+    id:'step-' + (i+1), device_id, recipe, digest, retries:Number($('retries').value)
+  }));
+  if (recipe === 'health') {
+    const limits = Object.fromEntries(metrics.filter(k => $(k).value !== '').map(k => [k,Number($(k).value)]));
+    if (Object.keys(limits).length) for (const step of steps) step.limits = limits;
+  }
+  return {key,steps,name:$('name').value.trim() || (recipe === 'health' ? '设备健康巡检' : recipe),
+    delay:Number($('delay').value),count:Number($('count').value),
+    interval:$('interval').disabled ? 0 : Number($('interval').value)};
+}
+function feedback(msg,error=false) {
+  $('feedback').className = 'caption ' + (error ? 'error' : 'success');
+  text('feedback',msg);
+}
+async function submit(event) {
+  event.preventDefault();
+  if (submitting) return;
+  try { pending ||= makePayload(); }
+  catch (err) { feedback(err.message,true); return; }
+  submitting = true;
+  updateForm();
+  try {
+    const data = await api('work',pending);
+    pending = null;
+    selection.clear();
+    $('name').value = $('search').value = $('filter').value = '';
+    drawDevices();
+    feedback('已提交 ' + data.id + '，可关闭本页。');
+    accept(data);
+    refresh();
+  } catch (err) {
+    if (err.status >= 400 && err.status < 500 && err.status !== 429) pending = null;
+    feedback(err.message + (pending ? ' 重试会沿用编号 ' + pending.key + '，不会重复创建。' : ''),true);
+  } finally { submitting = false; updateForm(); }
+}
+function drawRuns() {
+  const filter = $('filter').value;
+  const q = $('search').value.trim().toLowerCase();
+  const rows = runs.filter(r => (!filter || (filter === 'live' ? active(r.state) : r.state === filter))
+    && (r.id + ' ' + r.name).toLowerCase().includes(q));
+  text('totals', '显示 ' + rows.length + ' / 最近 ' + runs.length + ' 条');
+  if (!rows.length) {
+    $('runs').replaceChildren(node('div','empty',runs.length ? '没有符合条件的任务。' : '还没有任务。勾选设备即可发起第一次巡检。'));
+    return;
+  }
+  $('runs').replaceChildren(...rows.map(r => {
+    const row = node('button','run');
+    row.setAttribute('aria-pressed', String(current === r.id));
+    const info = node('div','grow');
+    info.append(node('strong','truncate',r.name),node('small','mono truncate',r.id));
+    const total = Object.values(r.summary).reduce((a,b) => a+b,0);
+    const done = ['ok','failed','blocked','skipped','timeout','cancelled','unknown']
+      .reduce((n,key) => n + (r.summary[key] || 0),0);
+    const line = node('div','progress','已结束 ' + done + '/' + total);
+    const bar = node('progress');
+    bar.max = total || 1;
+    bar.value = done;
+    bar.setAttribute('aria-label','已结束步骤');
+    line.append(bar);
+    row.append(info,badge(r.state),line,node('time','',stamp(r.updated)));
+    row.onclick = () => selectRun(r.id);
+    return row;
+  }));
+}
+function drawDetail() {
+  const r = detail;
+  $('cancel').hidden = !r || !active(r.state) || r.state === 'cancelling';
+  $('cancel').disabled = !!cancelling;
+  if (!r) return;
+  const header = node('div','row-between');
+  header.append(node('h3','title',r.name),badge(r.state));
+  const nodes = [header, node('div','title caption mono',r.id + ' · ' + r.key),
+    node('div','caption','第 ' + r.iteration + ' / ' + r.count + ' 轮 · 创建于 ' + stamp(r.created)
+      + (r.state === 'waiting' ? ' · 计划开始 ' + stamp(r.due) : ''))];
+  if (r.state === 'unknown') nodes.push(node('div','error','尚未确认执行结果，请先到设备核查，避免重复执行。'));
+  for (const s of r.steps) {
+    const block = node('div','step');
+    const head = node('div','row-between');
+    head.append(node('strong','',deviceName(s.device_id)),badge(s.state));
+    block.append(head,node('small','mono',[s.device_id,s.recipe + ' v' + s.version,s.id,s.job_id,s.task_id].filter(Boolean).join(' · ')),
+      node('small','', '已执行 ' + s.attempts + ' 次' + (s.exit_code != null ? ' · 退出码 ' + s.exit_code : '')));
+    if (s.limits && Object.keys(s.limits).length) {
+      const formats = {min_disk_gb:['剩余磁盘 ≥ ',' GB'], max_cpu_percent:['CPU ≤ ','%'], max_memory_percent:['内存 ≤ ','%']};
+      block.append(node('small','',metrics.filter(k => s.limits[k] != null)
+        .map(k => formats[k][0] + s.limits[k] + formats[k][1]).join(' · ')));
+    }
+    if (s.error) block.append(node('div','error',reason(s.error)));
+    if (s.output != null) {
+      const lines = s.recipe === 'health' ? JSON.stringify(s.output,null,2)
+        : [s.output.stdout, s.output.stderr ? '[stderr]\n' + s.output.stderr : ''].filter(Boolean).join('\n');
+      if (lines) block.append(node('pre','',lines));
+      else block.append(node('small','','没有输出'));
+    }
+    nodes.push(block);
+  }
+  if (r.history?.length) {
+    const history = node('details');
+    history.open = !!$('detail').querySelector('details')?.open;
+    history.append(node('summary','', '历史轮次（' + r.history.length + '）'));
+    for (const item of [...r.history].reverse()) {
+      const row = node('div','entry wrap');
+      row.append(node('time','',stamp(item.time)),node('span','','第 ' + item.iteration + ' 轮'),
+        badge(item.state),node('small','',Object.entries(item.summary).map(([k,n]) => (labels.get(k)||k)+' '+n).join(' · ')));
+      history.append(row);
+    }
+    nodes.push(history);
+  }
+  $('detail').replaceChildren(...nodes);
+}
+function accept(run) {
+  current = run.id;
+  detail = run;
+  runs = [run,...runs.filter(r => r.id !== current)].slice(0,100);
+  lastRuns = '';
+  alertAt('actionError','');
+  drawRuns();
+  drawDetail();
+}
+let requestIndex = 0;
+async function selectRun(id) {
+  const index = ++requestIndex;
+  current = id;
+  detail = null;
+  alertAt('actionError','');
+  text('detail','正在读取任务详情…');
+  drawRuns();
+  drawDetail();
+  try {
+    const data = await api('work/' + encodeURIComponent(id));
+    if (current !== id || index !== requestIndex) return;
+    detail = data;
+    drawDetail();
+    if (window.matchMedia('(max-width:760px)').matches) $('inspector').scrollIntoView({block:'start'});
+  } catch (err) {
+    if (current === id && index === requestIndex) text('detail',err.message);
+  }
+}
+async function cancelRun() {
+  if (!detail || cancelling || !active(detail.state)) return;
+  if (!confirm('取消“' + detail.name + '”的未完成步骤和后续轮次？已完成的操作会保留。')) return;
+  const id = current;
+  cancelling = id;
+  $('cancel').disabled = true;
+  try {
+    const data = await api('work/' + encodeURIComponent(id), {action:'cancel'});
+    if (id === current) accept(data);
+    refresh();
+  } catch (err) {
+    if (id === current) alertAt('actionError',err.message);
+  } finally { cancelling = ''; $('cancel').disabled = false; }
+}
+function drawEvents() {
+  const rows = events.map(event => {
+    const row = node('div','entry wrap');
+    const type = event.kind.replace(/^(step|iteration)_/,'');
+    const subject = event.subject;
+    const task = runs.find(r => r.id === subject);
+    const name = task?.name || deviceName(subject);
+    const prefix = event.kind.startsWith('step_') ? '步骤 ' : event.kind.startsWith('iteration_') ? '轮次 ' : '';
+    row.append(node('time','',stamp(event.stamp)),badge(type),node('span','grow title',
+      name + (prefix ? ' · ' + prefix + event.detail : '')));
+    return row;
+  });
+  $('events').replaceChildren(...(rows.length ? rows : [node('div','empty','暂无事件。')]));
+}
+function ingest(page) {
+  const fresh = page.events.filter(e => e.seq > cursor);
+  if (caughtUp && notices) {
+    for (const event of fresh) {
+      if (!['ok','failed','unknown','cancelled','online','offline','iteration_failed'].includes(event.kind)) continue;
+      try {
+        new Notification('team-workers · ' + (labels.get(event.kind) || '本轮失败'),{
+          body:deviceName(event.subject), tag:event.subject
+        });
+      } catch {
+        notices = false;
+        text('notify','开启桌面通知');
+        text('noticeHint','当前浏览器不支持桌面通知，请在此查看事件。');
+        break;
+      }
+    }
+  }
+  cursor = Math.max(cursor,page.cursor);
+  if (fresh.length || !events.length) {
+    events = [...fresh.reverse(),...events].slice(0,50);
+    drawEvents();
+  }
+  if (page.events.length < 100) caughtUp = true;
+}
+async function toggleNotify() {
+  if (!notices) {
+    try {
+      if (await Notification.requestPermission() !== 'granted') {
+        text('noticeHint','未获得通知权限，可在浏览器设置中调整。');
+        return;
+      }
+    } catch { text('noticeHint','当前浏览器无法开启桌面通知。'); return; }
+  }
+  notices = !notices;
+  text('notify', notices ? '关闭桌面通知' : '开启桌面通知');
+  text('noticeHint', notices ? '本页打开时提醒任务结果和设备上下线' : '桌面通知已关闭');
+}
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  clearTimeout(timer);
+  $('refresh').disabled = true;
+  const id = current, index = requestIndex, prior = detail;
+  try {
+    const [inventory, recent, page] = await Promise.all([
+      api('devices'),api('work'),api('work/events?after=' + cursor)
+    ]);
+    const signature = JSON.stringify(inventory.devices.map(d => [d.device_id,d.display_name,d.enabled,d.status,d.info?.recipes]));
+    if (signature !== lastDevices && !pending) {
+      devices = inventory.devices;
+      lastDevices = signature;
+      catalog();
+    }
+    text('version',inventory.hub_version ? 'Hub ' + inventory.hub_version : '');
+    const listSignature = JSON.stringify(recent.runs);
+    if (listSignature !== lastRuns && current === id && detail === prior) {
+      runs = recent.runs;
+      lastRuns = listSignature;
+      drawRuns();
+    }
+    ingest(page);
+    if (id && current === id && index === requestIndex && detail === prior &&
+        (!prior || active(prior.state) || prior.updated !== runs.find(r => r.id === id)?.updated)) {
+      const next = await api('work/' + encodeURIComponent(id));
+      if (current === id && index === requestIndex && prior === detail && next.updated !== prior?.updated) {
+        detail = next;
+        drawDetail();
+      }
+    }
+    alertAt('connection','');
+    text('status',inventory.devices.filter(d => d.status === 'online').length + ' 台在线 · '
+      + recent.runs.filter(r => active(r.state)).length + ' 个未完成任务 · ' + new Date().toLocaleTimeString('zh-CN') + ' 更新');
+  } catch (err) {
+    alertAt('connection',err.message + ' 页面将自动重试。');
+  } finally {
+    refreshing = false;
+    $('refresh').disabled = false;
+    timer = setTimeout(refresh, !caughtUp && cursor && $('connection').hidden ? 350 : 5000);
+  }
+}
+$('refresh').onclick = refresh;
+$('form').onsubmit = submit;
+$('cancel').onclick = cancelRun;
+$('edit').onclick = () => {
+  pending = null;
+  updateForm();
+  feedback('请先核对最近任务，避免重复提交。',true);
+  refresh();
+};
+$('recipe').onchange = () => { selection.clear(); drawDevices(); };
+$('count').oninput = updateForm;
+$('selectAll').onclick = () => {
+  if (selection.size) selection.clear();
+  else for (const d of devices) {
+    const info = spec(d,$('recipe').value);
+    if (info && selection.size < 32) selection.set(d.device_id,info.digest);
+  }
+  drawDevices();
+};
+$('search').oninput = drawRuns;
+$('filter').onchange = drawRuns;
+$('notify').onclick = toggleNotify;
+if (!('Notification' in window) || !window.isSecureContext) {
+  $('notify').disabled = true;
+  text('noticeHint','桌面通知需要 HTTPS 和支持通知的浏览器。');
+}
+refresh();
+</script>
+</body>
+</html>

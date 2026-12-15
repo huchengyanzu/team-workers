@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import os
+import sys
 from pathlib import Path
 
 MAX_BYTES = 8 * 1024 * 1024
@@ -114,6 +115,9 @@ class FileTools:
             for parent in [raw] + list(raw.parents):
                 if parent.is_symlink() and str(parent) != str(raw):
                     real = str(parent.resolve(strict=False))
+                    if (sys.platform == "darwin" and str(parent) in ("/var", "/tmp")
+                            and real == "/private" + str(parent)):
+                        continue  # target is still checked against the canonical root below.
                     if not any(real == r or real.startswith(r + os.sep) for r in self.roots):
                         return None, "拒绝经符号链接逃逸: %s" % parent
             # 拒绝直接操作符号链接本身（跟随到目标由上面白名单校验）

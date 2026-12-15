@@ -10,7 +10,13 @@
 | Linux (x86_64) | `dist/team-workers-device-linux` | `chmod +x team-workers-device-linux && ./team-workers-device-linux` |
 | Windows (x86_64) | `dist/team-workers-device-win.exe` | 双击运行 |
 
-> 单文件内置：执行内核（4 工具）、文件工具、Web 配置页。配置文件 `device.json` 生成在**程序运行目录**，可随时用配置页改。
+> 单文件内置：执行内核（4 工具）、文件工具、Web 配置页。默认配置文件 `device.json` 位于当前用户的应用数据目录，可在配置页修改。使用 `--config` 时以指定路径为准。
+
+## 版本和运行状态
+
+本机配置页显示运行中的客户端版本。三端命令行均可用 `--version` 检查文件版本。Windows 文件属性和 macOS App 使用同一版本源 `prototype/ws_remote/tw_version.py`。管理台「设备」可查看最后心跳、版本和会话，点「诊断」查看资源及依赖。版本比较以 Hub 的运行版本为参考，升级前请核对下载中心目标平台的包，升级后以新心跳为准。
+
+设备每 20 秒随心跳上报 CPU、内存、用户主目录所在磁盘空间及所有网卡合计收发速率。CPU 和网速需要两个采样点，缺少 `psutil` 或系统限制读取时相应数据不可用。依赖检查仅检查 PATH 中的固定工具名，不执行工具、不上传路径，也不代表已获准执行。
 
 ## 首次配置（三端相同）
 
@@ -76,20 +82,28 @@ app 的 Dock 图标正常显示；如 Dock 被系统设为自动隐藏，把鼠�
 
 可选的 `windows-launch.ps1` 用于从本机切换会话，具体用法见 [Windows 权限与交互桌面](../skill/device-remote/README.md#windows-权限与交互桌面)。
 
-**自行重打**：在 Windows 上先 `python -m pip install pyinstaller websockets`，
+**自行重打**：在 Windows 上先 `python -m pip install pyinstaller -r ../requirements.txt`，
 再 `python build_win.py`，产物覆盖 `dist/team-workers-device-win.exe`。
 
 ## skill 分发
 
 在仓库根目录运行 `python3 packaging/build_skill.py --server https://hub.example.com`，将示例地址换成实际 Hub 的 HTTPS 地址。
-生成的 `packaging/dist/device-remote.zip` 只包含 `SKILL.md`、`README.md` 和 `scripts/remote.py`，不包含本地配置或令牌。
+生成的 `packaging/dist/device-remote.zip` 包含 Skill 文档、工作流与目录同步指南，以及 `scripts/` 中所需的 CLI 模块，不包含本地配置或令牌。
 将压缩包解压到 `~/.workbuddy/skills/` 等目录。首次使用请配置 `REMOTE_TOKEN`，升级时保留已有的 `scripts/config.local.json`。
 
 ## 自己重新打包（可选）
+
+在打包环境的 `packaging/` 目录先执行 `python3 -m pip install pyinstaller -r ../requirements.txt`。Windows 请使用运行打包脚本的同一 Anaconda 环境。
 
 `build_device.sh` 是打包脚本，需在**对应平台本机**运行（PyInstaller 不能跨平台）：
 - Mac：`bash build_device.sh macos`
 - Linux：`bash build_device.sh linux`
 - Windows：在 Windows 上运行 `packaging/build_win.py`（脚本已补齐，见上）
 
-源码在 `../prototype/ws_remote/`（device.py / device_web.py / file_tools.py）+ `../prototype/exec_server.py` + ui 页面。
+打包需要完整的 `../prototype/ws_remote/`（含 `ui/`、`tw_version.py`、`device_health.py`、`recipes.py` 等）以及 `../prototype/exec_server.py`。
+
+## 验证发布包
+
+`python3 packaging/build_hub.py` 按清单生成 `packaging/dist/team-workers-hub.zip`，只含服务端模块、管理台、依赖清单和 Windows 辅助脚本。设备端二进制与 Skill 分别构建，不会将本地数据、配置及旧版二进制带入 Hub 包。可以用 `--output` 指定独立的发行目录。
+
+本机运行 `python3 packaging/smoke_release.py <设备程序路径> <Skill压缩包路径>` 可用临时 Hub 验证客户端版本、异步提交、脚本摘要、重复请求、输出和事件。详见[验收记录](../docs/development-plan.md)。

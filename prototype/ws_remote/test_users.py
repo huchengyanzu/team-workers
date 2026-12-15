@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,7 +21,7 @@ class TestUserStore(unittest.TestCase):
         self.db = str(Path(self.tmp.name) / "hub.db")
         US.init_schema(self.db)
         # 模拟 Hub 建立的设备/任务表（含 owner_id）
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.executescript(
                 "CREATE TABLE IF NOT EXISTS devices(device_id TEXT PRIMARY KEY,display_name TEXT,"
                 "platform TEXT,key_hash TEXT,status TEXT,info_json TEXT,last_seen TEXT,"
@@ -34,7 +35,7 @@ class TestUserStore(unittest.TestCase):
         self.tmp.cleanup()
 
     def _mkdev(self, device_id, owner_id):
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.execute(
                 "INSERT INTO devices(device_id,display_name,platform,key_hash,status,"
                 "info_json,last_seen,enabled,created_at,owner_id) "
@@ -43,7 +44,7 @@ class TestUserStore(unittest.TestCase):
             )
 
     def _mktask(self, task_id, owner_id):
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.execute(
                 "INSERT INTO tasks(task_id,device_id,tool,args_json,state,created_at,owner_id) "
                 "VALUES(?,?,?,'{}','done',?,?)",
@@ -118,7 +119,7 @@ class TestUserStore(unittest.TestCase):
         # 注入串不是合法邮箱，被拒绝；且无论接受与否，表结构都不被破坏（参数化查询）
         u, err = US.create_user(self.db, attack, "Str0ng!Pass2026")
         self.assertIsNone(u)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             names = [r[0] for r in c.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")]
         self.assertIn("users", names)  # 表未被删
@@ -136,7 +137,7 @@ class TestEmailRegistration(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = str(Path(self.tmp.name) / "hub.db")
         US.init_schema(self.db)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.executescript(
                 "CREATE TABLE IF NOT EXISTS devices(device_id TEXT PRIMARY KEY,display_name TEXT,"
                 "platform TEXT,key_hash TEXT,status TEXT,info_json TEXT,last_seen TEXT,"
@@ -154,7 +155,7 @@ class TestEmailRegistration(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertEqual(len(code), 6)
         # 库里只存 hash，不存明文
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             stored = c.execute("SELECT code_hash FROM email_codes").fetchone()[0]
         self.assertNotEqual(stored, code)
         ok, e = US.verify_email_code(self.db, "a@x.com", code)
@@ -221,7 +222,7 @@ class TestMigration(unittest.TestCase):
 
     def _legacy(self, user="legacy@example.com", password="Legacy!Pass2026"):
         salt, digest = PasswordHasher.make(password)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             c.executemany("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
                           [("admin_user", user), ("admin_salt", salt), ("admin_hash", digest)])
@@ -245,7 +246,7 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(u["control_token"], token)
         self.assertTrue(US.verify_login(self.db, "legacy@example.com", pwd)[0])
         # 旧设备归到管理员
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             owner = c.execute("SELECT owner_id FROM devices WHERE device_id='dev-old'").fetchone()[0]
         self.assertEqual(owner, u["id"])
         self.assertTrue(US.owns_device(self.db, u["id"], "dev-old"))

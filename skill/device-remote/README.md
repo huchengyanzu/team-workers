@@ -13,7 +13,10 @@ device-remote/
 ├── SKILL.md            # 技能说明（AI 读取的触发/配置/安全/回执规则）
 ├── README.md           # 本文件（安装与使用）
 └── scripts/
-    └── remote.py       # 控制端 CLI（纯标准库，urllib）
+    ├── remote.py       # 控制端 CLI
+    ├── work.py         # 异步工作流
+    ├── folder_sync.py  # 目录同步
+    └── folder_transport.py  # 构建时从 transfer.py 加入分发包
 ```
 
 ## 安装
@@ -179,6 +182,13 @@ python3 scripts/remote.py --json list
 设备上线后用 `python3 scripts/remote.py list` 找到它的 device_id，即可用本 skill 遥控。
 注意：设备端填的是**私钥**，本 skill 填的是**控制 token**，二者不同、不要混用。
 服务端地址必须是 `/ws` 结尾，写成其它路径会 404 离线。Windows 上若自编译，必须遵守上文「运行环境与 TLS / OpenSSL」要求；官方 exe 已内置正确 OpenSSL，无需处理。更多细节见 `SKILL.md` 的「设备端程序使用说明」。
+
+## 任务中心与目录同步
+
+- [异步工作流与事件](WORK.md) 支持登记脚本、离线排队、批量提交、计划执行、结果查询和通知。
+- [目录同步](SYNC.md) 支持差异、增量、批量选择、压缩与双设备中转。
+
+升级时请使用完整分发包，并保留原有本地配置。
 
 ## 文件传输、后台任务和批量计划
 

@@ -7,6 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/packaging/dist"
 APP="$OUT/team-workers-device.app"
+read -r VERSION BUILD_NUMBER < <(cd "$ROOT/prototype/ws_remote" && python3 -c 'from tw_version import VERSION, BUILD_NUMBER; print(VERSION, BUILD_NUMBER)')
 
 echo "=== 1/4 构建单文件设备端 ==="
 bash "$ROOT/packaging/build_device.sh" macos
@@ -18,7 +19,7 @@ cp "$OUT/team-workers-device-mac" "$APP/Contents/MacOS/team-workers-device-mac"
 chmod +x "$APP/Contents/MacOS/team-workers-device-mac"
 cp "$ROOT/packaging/icon.icns" "$APP/Contents/Resources/icon.icns"
 
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -31,8 +32,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>team-workers Device</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.0</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict>
 </plist>

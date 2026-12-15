@@ -229,7 +229,7 @@ class DeviceWebApi:
                 })
                 return
             if method == "GET" and path == "/api/local/info":
-                self._json(writer, 200, self.collect_info())
+                self._json(writer, 200, await asyncio.to_thread(self.collect_info))
                 return
             if method == "GET" and path == "/api/local/browse":
                 self._json(writer, 200, self._browse(query.get("path", [""])[0]))

@@ -2,6 +2,8 @@
 
 [English](README_EN.md) · 简体中文
 
+0.3.0 新增[异步任务中心](skill/device-remote/WORK.md)、[增量目录同步](skill/device-remote/SYNC.md)和 [Windows 本机协助与诊断](docs/windows-assist.md)。登录后打开 `/work.html` 可查看队列和事件。
+
 通过 WebSocket 长连接，让 AI Agent 在受控设备上执行命令、读写文件、管理设备。
 包含服务端、管理台、三端设备程序、Agent Skill 与部署脚本。
 
