@@ -12,6 +12,10 @@
 
 > 单文件内置：执行内核（4 工具）、文件工具、Web 配置页。默认配置文件 `device.json` 位于当前用户的应用数据目录，可在配置页修改。使用 `--config` 时以指定路径为准。
 
+## Windows 后台与桌面助手
+
+已有 Session 0 后台时，用同一账号登录普通桌面，在设备程序目录运行 `.\windows-setup.ps1 -DesktopAssistant` 可添加当前用户的开始菜单快捷方式。该参数仅创建快捷方式，保留原配置和启动方式。也可运行 `.\windows-launch.ps1 -Mode assistant` 或 `.\team-workers-device-win.exe --desktop-assistant`。本机配置页的默认端口是 18770。使用其他端口时给脚本传 `-WebPort`，给设备程序传 `--web-port`。详情见 [窗口验证](../skill/device-remote/WINDESK.md)。
+
 ## 版本和运行状态
 
 本机配置页显示运行中的客户端版本。三端命令行均可用 `--version` 检查文件版本。Windows 文件属性和 macOS App 使用同一版本源 `prototype/ws_remote/tw_version.py`。管理台「设备」可查看最后心跳、版本和会话，点「诊断」查看资源及依赖。版本比较以 Hub 的运行版本为参考，升级前请核对下载中心目标平台的包，升级后以新心跳为准。

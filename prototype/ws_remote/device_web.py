@@ -18,6 +18,7 @@
   GET  /api/local/browse?path= -> 列子目录（供配置页选择器点选；无 path 返回候选根目录）
   GET  /api/local/autostart  -> {enabled, supported, platform}
   POST /api/local/autostart  -> {enabled: true/false} 开关开机自启动（CSRF 同 config）
+  POST /api/local/window-session -> 同一账号的桌面助手连接 Session 0 后台
   POST /api/local/windesk    -> 打开本机测试窗口选择框（仅当前系统用户）
   POST /api/local/exit       -> 请求设备端进程优雅退出（CSRF 同 config）
 """
@@ -38,6 +39,7 @@ from urllib.parse import parse_qs, urlparse
 from exec_server import (private_directory, user_data_dir, win_current_sid,
                          win_process_sid, win_tcp_owner_pid, write_private_text)
 from xml.sax.saxutils import escape as _xml_escape
+from desktop_session import DesktopBroker, ENDPOINT, PROTOCOL, peer_session
 
 
 def _resource_dir() -> Path:
@@ -245,6 +247,25 @@ class DeviceWebApi:
                     self._json(writer, 403, {"error": "CSRF check failed"})
                     return
                 self._json(writer, 200, self._set_autostart(bool(body.get("enabled"))))
+                return
+            if method == "POST" and path == ENDPOINT:
+                if ("origin" in headers or headers.get("x-local-config") != "1" or length
+                        or headers.get("upgrade") != PROTOCOL or headers.get("connection", "").lower() != "upgrade"):
+                    self._json(writer, 403, {"error": "local assistant required"})
+                    return
+                state = self.state
+                conn, generation = state.conn, state.generation
+                if (not isinstance(state.desk, DesktopBroker) or state.status != "online" or conn is None
+                        or state.config.get("policy_mode", "off") != "off" or state.config.get("host_root")):
+                    self._json(writer, 409, {"error": "background unavailable"})
+                    return
+                session = await asyncio.to_thread(peer_session, writer, background=False)
+                if not session:
+                    self._json(writer, 403, {"error": "desktop identity mismatch"})
+                    return
+                if (conn is not state.conn or state.generation != generation or state.shutdown
+                        or not await state.desk.attach(reader, writer, session, state.config["device_id"])):
+                    self._json(writer, 409, {"error": "assistant unavailable"})
                 return
             if method == "POST" and path == "/api/local/windesk":
                 if not self._origin_ok(headers) or headers.get("x-local-config") != "1":

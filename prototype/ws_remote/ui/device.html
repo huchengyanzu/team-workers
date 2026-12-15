@@ -370,13 +370,20 @@
         var res = await api('/api/local/info');
         if (!res.ok) throw new Error('info');
         var d = res.data || {}, deps = d.dependencies || {}, execution = d.execution || {};
-        $('btn-windesk').style.display = d.windesk && d.windesk.installed ? '' : 'none';
+        $('btn-windesk').style.display = d.windesk && d.windesk.installed && !d.windesk.assistant ? '' : 'none';
         $('btn-windesk').disabled = !(d.windesk && d.windesk.interactive);
         $('btn-windesk').title = '需要在普通用户已解锁的桌面上选择一个测试窗口';
         $('client-version').textContent = '设备端 ' + (d.client_version ? 'v' + d.client_version : '版本未上报');
         renderResources(d);
         var box = $('host-info'); clear(box);
         box.appendChild(kv('主机名', d.hostname));
+        if (d.windesk && d.windesk.assistant) {
+          var labels = { waiting: '等待本机用户打开桌面助手', selecting: '本机用户正在选择窗口', sharing: '正在共享测试窗口' };
+          box.appendChild(kv('WinDesk', labels[d.windesk.assistant] || '不可用'));
+          if (d.windesk.assistant === 'waiting') {
+            box.appendChild(kv('登录后运行', 'team-workers-device-win.exe --desktop-assistant --web-port ' + location.port));
+          }
+        }
         box.appendChild(kv('平台 / 架构', (d.platform || '—') + ' / ' + (d.arch || '—')));
         box.appendChild(kv('内置 Python', d.python));
         box.appendChild(kv('CPU 逻辑核心', d.cpu_count));

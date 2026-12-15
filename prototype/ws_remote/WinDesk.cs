@@ -511,7 +511,8 @@ internal static partial class WinDesk
             Forms.Application.EnableVisualStyles();
             var form = new Forms.Form
             {
-                Text = "Team Workers · WinDesk",
+                Text = args.Length == 2 && args[0] == "--device"
+                    ? "Team Workers · WinDesk · " + args[1] : "Team Workers · WinDesk",
                 TopMost = true,
                 MinimizeBox = false,
                 MaximizeBox = false,

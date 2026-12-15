@@ -213,9 +213,9 @@ def win_process_sid(pid: int) -> str:
 
 
 def win_tcp_owner_pid(local_port: int, remote_port: int) -> int:
-    """查本机回环上已建立连接的属主 PID；找不到返回 0。
+    """查本机回环上已建立连接的对端 PID；找不到返回 0。
 
-    local_port 是服务端（本进程）端口，remote_port 是客户端端口。
+    local_port 是本进程端口，remote_port 是对端进程端口。
     """
     import ctypes
     from ctypes import wintypes
@@ -254,9 +254,10 @@ def win_tcp_owner_pid(local_port: int, remote_port: int) -> int:
         if laddr != LOOPBACK or raddr != LOOPBACK:
             continue
         # 表里的端口是高字节在前的网络序，取低 16 位再换算
-        if socket.ntohs(lport & 0xFFFF) != int(local_port):
+        # 回环连接包含两条记录。对端记录的本地端口是本进程看到的远端端口。
+        if socket.ntohs(lport & 0xFFFF) != int(remote_port):
             continue
-        if socket.ntohs(rport & 0xFFFF) != int(remote_port):
+        if socket.ntohs(rport & 0xFFFF) != int(local_port):
             continue
         return int(pid)
     return 0

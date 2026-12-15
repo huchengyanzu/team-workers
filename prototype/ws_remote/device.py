@@ -46,6 +46,7 @@ from exec_server import (Executor, McpServer, check_parent_directories, private_
 from device_health import sampler
 from windesk_protocol import TOOL
 from windesk import WinDesk
+from desktop_session import DesktopBroker, run_assistant
 from tw_version import VERSION
 from recipes import recipe_catalog, resolve_recipe
 from device_web import DeviceState, DeviceWebApi  # noqa: E402
@@ -167,7 +168,14 @@ async def run(state: DeviceState, once: bool = False) -> None:
 
                     async def heartbeat():
                         while True:
-                            await asyncio.sleep(20)
+                            if isinstance(desk, DesktopBroker):
+                                try:
+                                    await asyncio.wait_for(desk.changed.wait(), timeout=20)
+                                except asyncio.TimeoutError:
+                                    pass
+                                desk.changed.clear()
+                            else:
+                                await asyncio.sleep(20)
                             try:
                                 await ws.send(json.dumps({
                                     "type": "heartbeat", "info": await asyncio.to_thread(heartbeat_info, cfg, desk),
@@ -403,7 +411,6 @@ def main() -> None:
     _exe = str(Path(sys.executable).resolve())
     app_mode = (bool(getattr(sys, "frozen", False)) and sys.platform == "darwin"
                 and ".app/Contents/" in _exe)
-    default_config = resolve_default_config(_exe, app_mode)
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--version", action="version", version="team-workers-device " + VERSION)
@@ -411,6 +418,8 @@ def main() -> None:
     ap.add_argument("--once", action="store_true", help="只连接一次，断开即退出（测试用）")
     ap.add_argument("--web-port", type=int, default=0,
                     help="本地配置页端口；0=自动选 18770（被占用则 18771…），-1=禁用")
+    ap.add_argument("--desktop-assistant", action="store_true",
+                    help="普通 Windows 桌面用户主动连接本机 Session 0 设备端，仅共享所选测试窗口")
     ap.add_argument("--no-web", action="store_true", help="禁用本地配置页")
     # 三端统一：启动即自动打开本地配置页；开机自启用 --no-browser / TEAM_WORKERS_NO_BROWSER=1 抑制。
     ap.add_argument("--open-browser", action="store_true",
@@ -419,6 +428,21 @@ def main() -> None:
     ap.add_argument("--no-browser", action="store_true",
                     help="不自动打开浏览器（开机自启/后台运行时用）")
     args = ap.parse_args()
+    if args.desktop_assistant:
+        if args.config or args.no_web or args.once or not 0 <= args.web_port <= 65535:
+            ap.error("桌面助手只接受后台的本机端口 --web-port")
+        try:
+            asyncio.run(run_assistant(WinDesk(), args.web_port or 18770))
+        except (EOFError, KeyboardInterrupt):
+            print("桌面助手已断开，共享结束。")
+        except (OSError, RuntimeError, ValueError, asyncio.TimeoutError) as exc:
+            raise SystemExit("桌面助手连接失败，请检查本机后台和端口。%s" % exc) from exc
+        return
+    default_config = resolve_default_config(_exe, app_mode)
+    if args.web_port == -1:
+        args.no_web = True
+    elif not 0 <= args.web_port <= 65535:
+        ap.error("本机端口应为 1 至 65535，0 自动选择，-1 禁用")
     if args.no_browser:
         args.open_browser = False
 
@@ -432,7 +456,10 @@ def main() -> None:
     # utf-8-sig 容忍 Windows 记事本/PowerShell 保存的 BOM（否则 json.loads 报 Unexpected UTF-8 BOM）
     legacy = () if args.config or app_mode else (Path(_exe).parent, Path.cwd())
     config = load_config(cfg_path, legacy)
-    state = DeviceState(desk=WinDesk(local_ui=not args.no_web), config=config, config_path=str(cfg_path),
+    desk = WinDesk(local_ui=not args.no_web)
+    if desk.installed and desk.local_ui and execution_context().get("session_id") == 0:
+        desk = DesktopBroker()
+    state = DeviceState(desk=desk, config=config, config_path=str(cfg_path),
                         last_change=time.time() if config else 0.0)
     web = None
     web_port = 0

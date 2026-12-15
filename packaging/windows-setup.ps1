@@ -11,10 +11,42 @@
 #        where / git / python / node / npm）。需要收窄或扩展请在本地配置页
 #       http://127.0.0.1:18770/ 里调整，或运行后手工编辑 device.json。
 
+[CmdletBinding()]
+param(
+    [switch]$DesktopAssistant,
+    [ValidateRange(1,65535)]
+    [int]$WebPort = 18770
+)
 $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cfg = Join-Path $dir "device.json"
 $exe = Join-Path $dir "team-workers-device-win.exe"
+
+# Existing background installations only need a local, user-launched shortcut.
+if ($DesktopAssistant) {
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "缺少设备端 $exe" }
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+        -not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -eq 0) {
+        throw "请从本机普通用户的桌面运行安装脚本"
+    }
+    $programs = [Environment]::GetFolderPath('Programs')
+    $shortcut = Join-Path $programs 'Team Workers 桌面助手.lnk'
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+    $link.TargetPath = $exe
+    $link.Arguments = "--desktop-assistant --web-port $WebPort"
+    $link.WorkingDirectory = $dir
+    $link.Description = '本机选择一个测试窗口。关闭助手即停止共享。'
+    $link.Save()
+    Write-Host "已添加开始菜单快捷方式 $shortcut"
+    return
+}
+
+$background = Get-Process -Name 'team-workers-device-win' -ErrorAction SilentlyContinue |
+    Where-Object { $_.SessionId -eq 0 -and $_.Path -eq $exe }
+if ($background) {
+    throw "本机已有 Session 0 后台。请使用 -DesktopAssistant 添加桌面助手入口。"
+}
 
 Write-Host "team-workers 设备端配置" -ForegroundColor Cyan
 Write-Host "配置将写入：$cfg"

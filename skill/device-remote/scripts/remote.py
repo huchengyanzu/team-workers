@@ -174,6 +174,10 @@ def _http_error(status: int, obj: Any) -> RemoteError:
             return RemoteError("设备离线（HTTP 409）" + suffix, kind="offline")
         if code == "windesk_unavailable" or detail == "WinDesk requires a Windows device with the bundled helper":
             return RemoteError("当前设备未提供兼容的 WinDesk 组件（HTTP 409）", kind="unavailable")
+        if code == "assistant_waiting":
+            return RemoteError("请登录 Windows 并从开始菜单打开 Team Workers 桌面助手（HTTP 409）", kind="unavailable")
+        if code == "window_pending":
+            return RemoteError("等待本机用户选择并共享测试窗口（HTTP 409）", kind="unavailable")
         if code == "desktop_unavailable" or detail == "WinDesk requires an interactive desktop":
             return RemoteError("WinDesk 需要普通用户的交互桌面和本机配置页（HTTP 409）", kind="unavailable")
         return RemoteError("请求冲突（HTTP 409）" + suffix, kind="conflict")

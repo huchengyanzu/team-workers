@@ -565,6 +565,10 @@ class Hub:
             return 409, {"error_code": "windesk_unavailable",
                          "error": "WinDesk requires a Windows device with the bundled helper"}
         if arguments["op"] != "status" and not cap.get("interactive"):
+            if cap.get("assistant") == "waiting":
+                return 409, {"error_code": "assistant_waiting", "error": "Start the local desktop assistant"}
+            if cap.get("assistant") == "selecting":
+                return 409, {"error_code": "window_pending", "error": "Select a test window locally"}
             return 409, {"error_code": "desktop_unavailable", "error": "WinDesk requires an interactive desktop"}
         return await self._relay(conn, "windesk", arguments)
 

@@ -1,13 +1,17 @@
 # Run locally in a signed-in user's PowerShell session. No stored credentials or auto-start changes.
 [CmdletBinding()]
 param(
-    [ValidateSet('normal', 'desktop', 'admin')]
-    [string]$Mode = 'normal'
+    [ValidateSet('normal', 'desktop', 'admin', 'assistant')]
+    [string]$Mode = 'normal',
+    [ValidateRange(1,65535)]
+    [int]$WebPort = 18770
 )
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PSScriptRoot 'team-workers-device-win.exe'
 $cfg = Join-Path $PSScriptRoot 'device.json'
-foreach ($file in @($exe, $cfg)) {
+$files = @($exe)
+if ($Mode -ne 'assistant') { $files += $cfg }
+foreach ($file in $files) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
 }
 if (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -eq 0) {
@@ -19,9 +23,17 @@ $admin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 if ($Mode -ne 'admin' -and $admin) {
     throw 'Open a non-elevated PowerShell to launch normal or desktop mode.'
 }
+if ($Mode -eq 'assistant') {
+    & $exe --desktop-assistant --web-port $WebPort
+    if ($LASTEXITCODE -ne 0) { throw 'Could not attach to the local background device.' }
+    return
+}
 $session = (Get-Process -Id $PID).SessionId
 $existing = Get-Process -Name 'team-workers-device-win' -ErrorAction SilentlyContinue |
-    Where-Object { $_.SessionId -eq $session -and $_.Path -eq $exe }
+    Where-Object { $_.Path -eq $exe -and ($_.SessionId -eq $session -or $_.SessionId -eq 0) }
+if ($existing | Where-Object { $_.SessionId -eq 0 }) {
+    throw 'The device is running in Session 0. Use -Mode assistant to share a test window.'
+}
 if ($existing) {
     throw 'Close this device client in the current session before switching modes.'
 }

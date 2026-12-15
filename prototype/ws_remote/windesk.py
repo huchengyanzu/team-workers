@@ -46,7 +46,7 @@ class WinDesk:
             pass
         return "unavailable"
 
-    def open_local(self):
+    def open_local(self, *, device_id=None):
         if not self.info(execution_context())["interactive"]:
             return {"error": "请使用内置 WinDesk 的 Windows 普通交互会话"}
         with self._state:
@@ -55,7 +55,7 @@ class WinDesk:
             self._image = None
             try:
                 self._proc = subprocess.Popen(
-                    [str(self.exe)],
+                    [str(self.exe)] + (["--device", device_id] if device_id else []),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,

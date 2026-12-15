@@ -2,6 +2,8 @@
 
 [English](README_EN.md) · 简体中文
 
+0.5.0 支持 [Windows 后台与桌面助手](docs/windows-0.5.0.md)共用一个设备 ID。已有 Session 0 后台的用户可在同账号普通桌面运行 `team-workers-device-win.exe --desktop-assistant`，按需共享一个测试窗口。关闭助手后，后台任务继续执行。
+
 0.4.0 的 Windows x64 设备端内置 [WinDesk 窗口验证](skill/device-remote/WINDESK.md)。本机选择测试窗口后可按需截图，允许交互后可操作具名按钮。
 
 0.3.0 新增[异步任务中心](skill/device-remote/WORK.md)、[增量目录同步](skill/device-remote/SYNC.md)和 [Windows 本机协助与诊断](docs/windows-assist.md)。登录后打开 `/work.html` 可查看队列和事件。

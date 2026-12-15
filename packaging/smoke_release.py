@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import sys
 import tempfile
 from zipfile import ZipFile
@@ -16,7 +17,18 @@ import server
 from tw_version import VERSION
 
 
-async def smoke(binary, archive, root):
+async def smoke(binary, archive, root, *, session_zero=False):
+    if session_zero:
+        from execution_context import execution_context
+
+        if execution_context().get("session_id") != 0:
+            raise RuntimeError("--session-zero requires an existing Windows Session 0 test environment")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        options = ("--no-browser", "--web-port", str(port))
+    else:
+        options = ("--no-web",)
     token = secrets.token_hex(24)
     db = str(root / "local.sqlite")
     server.ensure_admin(db, "local-qa", None)
@@ -63,7 +75,7 @@ async def smoke(binary, archive, root):
 
     web = await asyncio.start_server(api.handle, "127.0.0.1", 0)
     url = "http://127.0.0.1:%d" % web.sockets[0].getsockname()[1]
-    async with web, server.ws_serve(hub.device_handler, "127.0.0.1", 0) as socket:
+    async with web, server.ws_serve(hub.device_handler, "127.0.0.1", 0) as ws_server:
         target = str(root / "sample.py")
         sample = root / "source.py"
         sample.write_text("import time\ntime.sleep(3)\nprint('smoke-ok')\n")
@@ -76,7 +88,7 @@ async def smoke(binary, archive, root):
                     key=key,
                     allowlist=[python],
                     allowed_roots=[str(root)],
-                    server_url="ws://127.0.0.1:%d" % socket.sockets[0].getsockname()[1],
+                    server_url="ws://127.0.0.1:%d" % ws_server.sockets[0].getsockname()[1],
                     recipes={
                         "sample": {
                             "version": "1",
@@ -91,7 +103,7 @@ async def smoke(binary, archive, root):
         client_env = env.copy()
         client_env.pop("REMOTE_TOKEN")
         client = await asyncio.create_subprocess_exec(
-            str(binary), "--config", str(cfg), "--no-web", "--once", cwd=root, env=client_env
+            str(binary), "--config", str(cfg), *options, "--once", cwd=root, env=client_env
         )
         try:
             for _ in range(250):
@@ -104,8 +116,27 @@ async def smoke(binary, archive, root):
                 raise RuntimeError("client offline or unexpected build version")
             if sys.platform == "win32":
                 code, result = await hub.windesk(did, {"op": "status"}, 1)
-                if code != 200 or not result.get("installed") or result.get("state") != "unavailable":
-                    raise RuntimeError("WinDesk must be installed but inactive in --no-web mode")
+                expected = "waiting" if session_zero else "unavailable"
+                if code != 200 or not result.get("installed") or result.get("state") != expected:
+                    raise RuntimeError(f"Expected WinDesk state {expected}")
+                if session_zero:
+                    info = hub.conns[did].info
+                    if info["execution"]["session_id"] != 0 or info["windesk"]["interactive"]:
+                        raise RuntimeError("Unexpected desktop capabilities in Session 0")
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    try:
+                        writer.write(
+                            f"GET /api/local/info HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode()
+                        )
+                        await writer.drain()
+                        header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+                        body = json.loads(await asyncio.wait_for(reader.read(), 5))
+                        if b" 200 " not in header or body["windesk"]["assistant"] != "waiting":
+                            raise RuntimeError("Local UI does not report a waiting assistant")
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                    print("PASS Session 0, local UI and Hub waiting for assistant")
             args = ("batch", "sample", did, "--key", "smoke", "--artifact", str(sample))
             started = asyncio.get_running_loop().time()
             run = await work(*args)
@@ -138,6 +169,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("skill", type=Path)
+    parser.add_argument(
+        "--session-zero",
+        action="store_true",
+        help="Test a Windows background client without opening a desktop",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
-        asyncio.run(smoke(args.binary.resolve(), args.skill.resolve(), Path(folder).resolve()))
+        asyncio.run(
+            smoke(
+                args.binary.resolve(),
+                args.skill.resolve(),
+                Path(folder).resolve(),
+                session_zero=args.session_zero,
+            )
+        )
