@@ -374,8 +374,13 @@ class DeviceWebApi:
             return [str(exe)]
         return [sys.executable]
 
+    def _win_startup_name(self):
+        return "TeamWorkersDesktop" if isinstance(self.state.desk, DesktopBroker) else "TeamWorkersDevice"
+
     def _win_run_command(self) -> str:
         args = list(self._launch_command())
+        if isinstance(self.state.desk, DesktopBroker):
+            return subprocess.list2cmdline(args + ["--desktop-standby", "--web-port", str(self.port)])
         args += ["--config", self.state.config_path or "device.json",
                  "--web-port", "18770", "--no-browser"]
         import subprocess as _sp
@@ -393,14 +398,16 @@ class DeviceWebApi:
                     r"Software\Microsoft\Windows\CurrentVersion\Run",
                     0, winreg.KEY_READ,
                 ) as key:
-                    winreg.QueryValueEx(key, "TeamWorkersDevice")
+                    winreg.QueryValueEx(key, self._win_startup_name())
                     enabled = True
             except FileNotFoundError:
                 enabled = False
             except Exception:
                 enabled = False
             return {"enabled": enabled, "supported": True, "platform": "win",
-                    "hint": "登录后自动在后台启动设备端"}
+                    "assistant": isinstance(self.state.desk, DesktopBroker),
+                    "hint": ("登录后打开桌面助手，不共享窗口，也不改变后台启动方式"
+                             if isinstance(self.state.desk, DesktopBroker) else "登录后自动在后台启动设备端")}
         return {"enabled": False, "supported": False, "platform": "other",
                 "hint": "当前平台暂不支持一键开关，请自行添加到系统启动项"}
 
@@ -458,11 +465,11 @@ class DeviceWebApi:
                     0, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE,
                 ) as key:
                     if enabled:
-                        winreg.SetValueEx(key, "TeamWorkersDevice", 0,
+                        winreg.SetValueEx(key, self._win_startup_name(), 0,
                                           winreg.REG_SZ, self._win_run_command())
                     else:
                         try:
-                            winreg.DeleteValue(key, "TeamWorkersDevice")
+                            winreg.DeleteValue(key, self._win_startup_name())
                         except FileNotFoundError:
                             pass
                 return {"ok": True, **self._autostart_status()}

@@ -12,6 +12,7 @@ from workflows import Workflows
 from recipes import recipe_catalog, resolve_recipe
 
 RECIPES = {
+    "visual.demo": {"command": ["echo", "verified"]},
     "test": {"command": ["echo", "pass"], "version": "3", "repeatable": True},
     "pause": {"command": ["sleep", "2"]},
     "fail": {"command": ["false"], "repeatable": True},
@@ -47,6 +48,13 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
         body = dict(key=key, steps=[dict(id="a", device_id=self.a, recipe="test")])
         body.update(kwargs)
         return self.w.route(1, "POST", "/api/work", {}, body)
+
+    async def test_visual_uses_registered_recipe_only(self):
+        run = await self.cli("work", "visual", "demo", self.a, self.b, "--key", "vis-01")
+        result = await self.cli("work", "show", run["id"], "--wait")
+        self.assertEqual([s["output"]["stdout"].strip() for s in result["steps"]], ["verified"] * 2)
+        await self.cli("work", "visual", "../other", self.a, "--key", "bad", code=1)
+        await self.cli("work", "visual", "missing", self.a, "--key", "missing", code=1)
 
     async def test_dependency_batch(self):
         steps = [

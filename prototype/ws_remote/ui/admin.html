@@ -833,6 +833,7 @@
           field('Hub', hubVersion ? 'v' + hubVersion : '未上报'),
           field('平台 / 架构', [info.platform || d.platform, info.arch].filter(Boolean).join(' / ')),
           field('会话', sessionText(info.execution) || '—'),
+          field('Windows 桌面', offline ? '设备离线' : ({locked:'已锁定',unlocked:'已解锁',disconnected:'会话断开',no_console:'没有活动控制台'}[(info.execution || {}).desktop_state] || '—')),
           field('WinDesk', offline ? '设备离线' : info.windesk && info.windesk.installed
             ? ({waiting: '等待本机桌面助手', selecting: '选择窗口中', sharing: '共享中 · 桌面 ' + info.windesk.desktop_session_id}[info.windesk.assistant]
               || (info.windesk.interactive ? '已安装 · 需本机共享' : '已安装 · 需普通交互会话')) : '未上报'),

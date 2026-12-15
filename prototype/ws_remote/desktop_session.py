@@ -12,7 +12,7 @@ import struct
 import sys
 
 from exec_server import win_current_sid, win_process_sid, win_tcp_owner_pid
-from execution_context import execution_context
+from execution_context import execution_context, desktop_state
 from windesk_protocol import BLOCK, valid
 
 PROTOCOL = "tw-window/1"
@@ -131,6 +131,7 @@ class DesktopBroker:
             "interactive": bool(link and link.state == "sharing"),
             "assistant": link.state if link else "waiting",
             "desktop_session_id": link.session if link else None,
+            "desktop_state": (context or {}).get("desktop_state") or desktop_state(link.session if link else 0),
         }
 
     def open_local(self):

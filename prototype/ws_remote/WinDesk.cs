@@ -492,6 +492,35 @@ internal static partial class WinDesk
         }
         finally { Environment.Exit(0); }
     }
+    // This login panel has no pipe, no window inventory and no sharing timer.
+    // A local click starts a fresh, separately confirmed selection.
+    static void Standby()
+    {
+        Forms.Application.EnableVisualStyles();
+        using (var form = new Forms.Form {
+            Text = "Team Workers · 桌面助手", ClientSize = new Size(410, 138),
+            StartPosition = Forms.FormStartPosition.CenterScreen,
+            FormBorderStyle = Forms.FormBorderStyle.FixedDialog, MaximizeBox = false,
+            AutoScaleMode = Forms.AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96, 96)
+        })
+        {
+            var info = new Forms.Label {
+                Left = 18, Top = 18, Width = 376, Height = 56,
+                Text = "桌面助手已就绪，当前未共享任何窗口。\n后台任务可独立运行。需要查看界面时，请选择测试窗口。"
+            };
+            var choose = new Forms.Button { Left = 157, Top = 86, Width = 137, Height = 32, Text = "选择测试窗口" };
+            var close = new Forms.Button { Left = 304, Top = 86, Width = 87, Height = 32, Text = "关闭" };
+            choose.Click += delegate {
+                try { RequirePhysical(); form.DialogResult = Forms.DialogResult.OK; }
+                catch (InvalidOperationException) { info.Text = "请先解锁当前桌面。"; }
+            };
+            close.Click += delegate { form.Close(); };
+            form.Controls.AddRange(new Forms.Control[] { info, choose, close });
+            if (form.ShowDialog() == Forms.DialogResult.OK)
+                Console.WriteLine("select");
+        }
+    }
+
     [STAThread]
     static void Main(string[] args)
     {
@@ -500,6 +529,12 @@ internal static partial class WinDesk
             session = Process.GetCurrentProcess().SessionId;
             if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
                 return;
+            if (args.Length == 1 && args[0] == "--standby")
+            {
+                if (session > 0 && Environment.UserInteractive)
+                    Standby();
+                return;
+            }
             if (args.Length == 1 && args[0] == "--probe")
             {
                 var state = LockState();

@@ -22,6 +22,10 @@ def register(sub):
     events = group.add_parser("events")
     events.add_argument("--after", type=int, default=0)
     events.add_argument("--follow", action="store_true")
+    visual = group.add_parser("visual", help="提交已登记的 visual. 应用离屏测试，按任务编号取结果")
+    visual.add_argument("app")
+    visual.add_argument("devices", nargs="+")
+    visual.add_argument("--key", required=True)
     batch = group.add_parser("batch", help="按设备批量提交同名本地模板")
     batch.add_argument("recipe")
     batch.add_argument("devices", nargs="+")
@@ -75,7 +79,13 @@ def run(args, api):
             raise api.RemoteError(f"读取工作流失败 {exc}") from exc
         if not isinstance(body, dict):
             raise api.RemoteError("工作流应为 JSON 对象")
-    if args.action == "batch":
+    if args.action == "visual":
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,56}", args.app):
+            raise api.RemoteError("无效的图形测试名称")
+        args.recipe = "visual." + args.app
+        args.delay, args.ttl, args.interval, args.count = 0, 86400, 0, 1
+        args.retries, args.artifact = 0, None
+    if args.action in ("batch", "visual"):
         if not 1 <= len(args.devices) <= 32:
             raise api.RemoteError("每次提交 1 到 32 台设备")
         if len(set(args.devices)) != len(args.devices):

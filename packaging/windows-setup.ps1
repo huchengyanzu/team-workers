@@ -14,6 +14,7 @@
 [CmdletBinding()]
 param(
     [switch]$DesktopAssistant,
+    [switch]$ManualOnly,
     [ValidateRange(1,65535)]
     [int]$WebPort = 18770
 )
@@ -22,7 +23,8 @@ $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cfg = Join-Path $dir "device.json"
 $exe = Join-Path $dir "team-workers-device-win.exe"
 
-# Existing background installations only need a local, user-launched shortcut.
+# Local, visible login panel only. No device credentials or sharing on sign-in.
+if ($ManualOnly -and -not $DesktopAssistant) { throw "-ManualOnly 需与 -DesktopAssistant 一起使用" }
 if ($DesktopAssistant) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "缺少设备端 $exe" }
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -39,6 +41,17 @@ if ($DesktopAssistant) {
     $link.Description = '本机选择一个测试窗口。关闭助手即停止共享。'
     $link.Save()
     Write-Host "已添加开始菜单快捷方式 $shortcut"
+    $startup = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    if ($ManualOnly) {
+        if (Get-ItemProperty -Path $startup -Name TeamWorkersDesktop -ErrorAction SilentlyContinue) {
+            Remove-ItemProperty -Path $startup -Name TeamWorkersDesktop
+        }
+        Write-Host "已关闭登录时自动打开助手。"
+    } else {
+        $panel = '"' + $exe + '" --desktop-standby --web-port ' + $WebPort
+        Set-ItemProperty -Path $startup -Name TeamWorkersDesktop -Value $panel
+        Write-Host "登录时自动打开可见的桌面助手。不会自动共享窗口。可用 -DesktopAssistant -ManualOnly 关闭。"
+    }
     return
 }
 

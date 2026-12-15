@@ -28,7 +28,18 @@ class WinDesk:
             "version": 1 if self.installed else 0,
             "installed": self.installed,
             "interactive": interactive,
+            "desktop_state": context.get("desktop_state", "unknown"),
         }
+
+    def standby(self):
+        if not self.info(execution_context())["interactive"]:
+            raise RuntimeError("请在普通 Windows 登录桌面打开助手")
+        # Nothing connects to the background process while this form is idle.
+        result = subprocess.run(
+            [str(self.exe), "--standby"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, cwd=str(self.exe.parent),
+        )
+        return result.returncode == 0 and result.stdout.strip() == b"select"
 
     def _probe(self):
         try:

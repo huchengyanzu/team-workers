@@ -418,6 +418,8 @@ def main() -> None:
     ap.add_argument("--once", action="store_true", help="只连接一次，断开即退出（测试用）")
     ap.add_argument("--web-port", type=int, default=0,
                     help="本地配置页端口；0=自动选 18770（被占用则 18771…），-1=禁用")
+    ap.add_argument("--desktop-standby", action="store_true",
+                    help="登录后打开本机待命面板，点击选择后才连接后台")
     ap.add_argument("--desktop-assistant", action="store_true",
                     help="普通 Windows 桌面用户主动连接本机 Session 0 设备端，仅共享所选测试窗口")
     ap.add_argument("--no-web", action="store_true", help="禁用本地配置页")
@@ -428,11 +430,14 @@ def main() -> None:
     ap.add_argument("--no-browser", action="store_true",
                     help="不自动打开浏览器（开机自启/后台运行时用）")
     args = ap.parse_args()
-    if args.desktop_assistant:
+    if args.desktop_assistant or args.desktop_standby:
         if args.config or args.no_web or args.once or not 0 <= args.web_port <= 65535:
             ap.error("桌面助手只接受后台的本机端口 --web-port")
         try:
-            asyncio.run(run_assistant(WinDesk(), args.web_port or 18770))
+            assistant = WinDesk()
+            if args.desktop_standby and not assistant.standby():
+                return
+            asyncio.run(run_assistant(assistant, args.web_port or 18770))
         except (EOFError, KeyboardInterrupt):
             print("桌面助手已断开，共享结束。")
         except (OSError, RuntimeError, ValueError, asyncio.TimeoutError) as exc:

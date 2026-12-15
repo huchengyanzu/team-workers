@@ -15,6 +15,43 @@ def windows_context(session, elevated, interactive):
             "interactive": bool(interactive and session)}
 
 
+def _lock_state(header, session):
+    if len(header) < 5 or header[0] != 1 or header[2] != session:
+        return "unknown"
+    if header[3] != 0:
+        return "disconnected"
+    return {0: "locked", 1: "unlocked"}.get(header[4], "unknown")
+
+
+def desktop_state(session):
+    """Report session metadata only. Never use this status as authorization."""
+    if os.name != "nt" or session is None:
+        return "unknown"
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    data = c.c_void_p()
+    size = w.DWORD()
+    try:
+        if not session:
+            kernel = c.WinDLL("kernel32")
+            kernel.WTSGetActiveConsoleSessionId.restype = w.DWORD
+            session = kernel.WTSGetActiveConsoleSessionId()
+            if session in (0, 0xFFFFFFFF):
+                return "no_console"
+        api = c.WinDLL("wtsapi32")
+        if not api.WTSQuerySessionInformationW(None, session, 25, c.byref(data), c.byref(size)):
+            return "unknown"
+        if not data.value or size.value < 20:
+            return "unknown"
+        return _lock_state((w.DWORD * 5).from_address(data.value), session)
+    except (OSError, AttributeError, ValueError):
+        return "unknown"
+    finally:
+        if data.value:
+            api.WTSFreeMemory(data)
+
+
 def execution_context():
     context = {"modes": ["current"]}
     try:
@@ -39,6 +76,7 @@ def execution_context():
             w.HANDLE(station), 1, c.byref(flags), c.sizeof(flags), c.byref(needed))
         elevated = bool(c.WinDLL("shell32").IsUserAnAdmin())
         context.update(windows_context(session.value, elevated, bool(visible and flags[2] & 1)))
+        context["desktop_state"] = desktop_state(session.value)
     except (OSError, AttributeError):
         pass
     return context

@@ -38,6 +38,22 @@ python3 scripts/remote.py work events --after 0
 
 Windows 可在自己的模板中使用本机 Python 名称和绝对路径。各设备的同名模板可以绑定不同参数。版本、参数或超时变化会改变摘要，队列中的旧模板将被阻止。请勿把令牌或口令写进参数。默认禁止对非重复性模板做失败重试和多轮调度。
 
+### 离屏图形回归
+
+将应用已有的离屏测试登记为 `visual.应用名` 模板，例如 `visual.player`。在测试环境安装 Pillow 并把 Skill 内的 `scripts/visual_test.py` 放到测试脚本旁。以下示例由应用的渲染函数输出一张新 PNG。渲染函数和参考图来自被测项目。
+
+```python
+from pathlib import Path
+from visual_test import verify
+from player.tests import render_player
+
+verify(render_player, Path(__file__).with_name("player.png"), tolerance=2, max_pixels=10)
+```
+
+`render_player(path)` 应同步写入指定路径。将以上脚本配置为模板的固定命令，用 `work visual player dev-a dev-b --key player-42` 提交后即可退出。用 `work show 任务编号 --wait` 查看结果。模板沿用版本摘要和任务队列。设备上没有预先登记应用时不会退回真实桌面操作。
+
+默认逐像素比较 RGBA 四个通道。某个通道差值超过 `tolerance` 时计入差异，超过 `max_pixels` 个差异像素或尺寸不同即失败。报告含尺寸、差异像素数和包围框（右边和下边为开区间）。缺失输出、损坏或动画 PNG 会导致任务失败。测试结束自动清理临时图，只回传测试输出。
+
 ### 分发已登记的脚本
 
 在本地模板中将脚本绝对路径作为参数，设置 `script_sha256` 为路径到预期 SHA-256 的映射。例如本地命令为 `["python3","/work/ci/check.py"]`，就提供 `{"/work/ci/check.py":"实际的64位小写十六进制摘要"}`。字段中只登记一个文件时，设备向所属账号公布该文件的目标路径和校验值。其他参数保留在设备本机。

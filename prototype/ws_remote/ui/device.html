@@ -41,7 +41,7 @@
         <span class="badge badge-brand badge-plain" id="client-version">设备端</span>
         <label class="switch-row" id="autostart-label" title="登录系统后自动启动设备端（后台运行，不自动弹浏览器）">
           <span class="switch"><input type="checkbox" id="autostart-toggle"><span class="switch-track"></span></span>
-          <span>开机自启动</span>
+          <span id="autostart-text">开机自启动</span>
         </label>
         <button class="btn btn-ghost btn-sm" id="btn-windesk" style="display:none" type="button">共享测试窗口</button>
         <button class="btn btn-ghost btn-sm" id="btn-quit" type="button" title="关闭本机设备端进程">退出程序</button>
@@ -262,6 +262,7 @@
         var box = $('autostart-toggle');
         box.disabled = !d.supported;
         box.checked = !!d.enabled;
+        $('autostart-text').textContent = d.assistant ? '登录时打开桌面助手' : '开机自启动';
         $('autostart-label').title = d.hint || '登录系统后自动启动设备端';
       } catch (e) { /* 本地服务不可达时保持默认 */ }
     }
@@ -272,7 +273,7 @@
         var res = await api('/api/local/autostart', { method: 'POST', body: { enabled: enabled } });
         if (res.ok && res.data && res.data.ok) {
           box.checked = !!res.data.enabled;
-          toast(enabled ? '已开启开机自启动' : '已关闭开机自启动');
+          toast((enabled ? '已开启' : '已关闭') + $('autostart-text').textContent);
         } else {
           box.checked = !enabled;
           toast((res.data && res.data.error) || '设置失败，请重试', 'err');
@@ -377,6 +378,10 @@
         renderResources(d);
         var box = $('host-info'); clear(box);
         box.appendChild(kv('主机名', d.hostname));
+        if (execution.desktop_state) {
+          var stateLabels = {locked:'已锁定',unlocked:'已解锁',disconnected:'会话断开',no_console:'没有活动控制台'};
+          box.appendChild(kv('Windows 桌面', stateLabels[execution.desktop_state] || '未知'));
+        }
         if (d.windesk && d.windesk.assistant) {
           var labels = { waiting: '等待本机用户打开桌面助手', selecting: '本机用户正在选择窗口', sharing: '正在共享测试窗口' };
           box.appendChild(kv('WinDesk', labels[d.windesk.assistant] || '不可用'));
