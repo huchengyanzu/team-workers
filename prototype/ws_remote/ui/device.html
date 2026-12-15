@@ -629,6 +629,7 @@
       try {
         var res = await api('/api/local/windesk', {method:'POST'});
         if (!res.ok) toast(res.data.error || '无法打开 WinDesk', 'err');
+        else if (res.data.already_open) toast('请使用已打开的 WinDesk 窗口，共享设置保持不变');
         else toast('请在 WinDesk 中选择窗口并开始共享');
       } catch (e) { toast('无法连接本机设备端', 'err'); }
     });

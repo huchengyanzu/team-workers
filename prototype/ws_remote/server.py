@@ -549,7 +549,7 @@ class Hub:
             return 404, {"error": "device not found"}
         conn = self.conns.get(device_id)
         if not conn or time.time() - conn.last_seen > HEARTBEAT_TIMEOUT:
-            return 409, {"error": "device offline"}
+            return 409, {"error_code": "device_offline", "error": "device offline"}
         if (conn.info or {}).get("transfer_version") != 1:
             return 400, {"error": "upgrade the device to use resumable transfers"}
         return await self._relay(conn, "transfer", arguments)
@@ -559,12 +559,13 @@ class Hub:
             return 404, {"error": "device not found"}
         conn = self.conns.get(device_id)
         if not conn or conn.owner_id != owner or time.time() - conn.last_seen > HEARTBEAT_TIMEOUT:
-            return 409, {"error": "device offline"}
+            return 409, {"error_code": "device_offline", "error": "device offline"}
         cap = (conn.info or {}).get("windesk")
         if not isinstance(cap, dict) or cap.get("version") != 1 or not cap.get("installed"):
-            return 409, {"error": "WinDesk requires a Windows device with the bundled helper"}
+            return 409, {"error_code": "windesk_unavailable",
+                         "error": "WinDesk requires a Windows device with the bundled helper"}
         if arguments["op"] != "status" and not cap.get("interactive"):
-            return 409, {"error": "WinDesk requires an interactive desktop"}
+            return 409, {"error_code": "desktop_unavailable", "error": "WinDesk requires an interactive desktop"}
         return await self._relay(conn, "windesk", arguments)
 
     async def poll_job(self, device_id, owner, job_id):
@@ -598,7 +599,7 @@ class Hub:
             return 404, {"error": "设备不存在：%s" % device_id}
         conn = self.conns.get(device_id)
         if not conn or time.time() - conn.last_seen > HEARTBEAT_TIMEOUT:
-            return 409, {"error": "设备离线：%s" % device_id}
+            return 409, {"error_code": "device_offline", "error": "设备离线：%s" % device_id}
         mode = arguments.get("mode", "current")
         context = (conn.info or {}).get("execution")
         if mode != "current" and (not isinstance(context, dict) or mode not in ("admin", "desktop", "normal")

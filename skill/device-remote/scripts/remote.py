@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""远程设备控制 —— 控制端命令行工具（纯 Python 标准库）。
+"""远程设备控制 —— 控制端命令行工具。
 
 通过远程控制服务端（hub）的 REST API 操作受控设备，仅用 urllib 发请求，
-不依赖第三方库，不直连设备、不读取任何私钥文件。
+仅 WinDesk 截图解密依赖 cryptography。不直连设备，不读取设备私钥。
 
 鉴权：所有请求头带 X-Control-Token。配置优先级（高→低）：
   --token / --base 参数 > 环境变量 REMOTE_TOKEN / REMOTE_SERVER >
@@ -54,10 +54,6 @@ DEFAULT_BASE = ""
 # 服务端同步等待任务结果的超时为 15s，客户端 HTTP 超时放宽到 30s，
 # 以便能收到服务端返回的 {state: "timeout"} 响应而不是自己先超时。
 HTTP_TIMEOUT = 30
-
-# 工具白名单与服务端 HttpApi.TOOLS 保持一致。
-TOOLS = ("exec", "start_job", "query_job", "cancel_job",
-         "file_read", "file_write", "file_list")
 
 
 class RemoteError(Exception):
@@ -144,24 +140,7 @@ def fail(msg: str) -> None:
 
 def handle_http_error(status: int, obj: Any) -> None:
     """把常见 HTTP 状态码翻译成明确提示；不会返回（直接退出）。"""
-    err = ""
-    if isinstance(obj, dict):
-        err = str(obj.get("error", ""))
-    suffix = ("：" + err) if err else ""
-    if status == 401:
-        fail("控制 token 错误或无效（HTTP 401）：请检查 REMOTE_TOKEN 环境变量或 --token 参数。")
-    if status == 403:
-        fail("无权限（HTTP 403）" + suffix)
-    if status == 404:
-        fail("资源不存在（HTTP 404）" + suffix)
-    if status == 409:
-        # 设备离线在服务端以 409 返回，必须明确回「离线」，不允许静默。
-        fail("离线：设备当前离线（HTTP 409）" + suffix)
-    if status == 400:
-        fail("请求被拒绝（HTTP 400）" + suffix + "（tool 须在白名单 %s 内）" % ",".join(TOOLS))
-    if status == 429:
-        fail("请求过于频繁（HTTP 429）" + suffix)
-    fail("服务端错误（HTTP %d）%s" % (status, suffix))
+    fail(str(_http_error(status, obj)))
 
 
 def ok_or_error(status: int, obj: Any) -> Any:
@@ -187,21 +166,30 @@ def _http_error(status: int, obj: Any) -> RemoteError:
     """把 HTTP 失败映射为回执 status，同时保留服务端错误原因。"""
     detail = _error_text(obj)
     suffix = ("：" + detail) if detail else ""
+    if status == 409:
+        code = obj.get("error_code") if isinstance(obj, dict) else None
+        # Older Hubs distinguish these responses only by their text.
+        if code == "device_offline" or (not code and (
+                detail == "device offline" or detail.startswith("设备离线："))):
+            return RemoteError("设备离线（HTTP 409）" + suffix, kind="offline")
+        if code == "windesk_unavailable" or detail == "WinDesk requires a Windows device with the bundled helper":
+            return RemoteError("当前设备未提供兼容的 WinDesk 组件（HTTP 409）", kind="unavailable")
+        if code == "desktop_unavailable" or detail == "WinDesk requires an interactive desktop":
+            return RemoteError("WinDesk 需要普通用户的交互桌面和本机配置页（HTTP 409）", kind="unavailable")
+        return RemoteError("请求冲突（HTTP 409）" + suffix, kind="conflict")
     kinds = {
         400: "rejected",
         401: "auth_error",
         403: "permission_error",
         404: "not_found",
-        409: "offline",
         429: "rate_limited",
     }
     kind = kinds.get(status, "http_error")
     messages = {
         400: "请求被拒绝（HTTP 400）",
-        401: "控制 token 错误或无效（HTTP 401）",
+        401: "控制 token 错误或无效（HTTP 401），请检查 REMOTE_TOKEN 或 --token",
         403: "无权限（HTTP 403）",
         404: "资源不存在（HTTP 404）",
-        409: "离线：设备当前离线（HTTP 409）",
         429: "请求过于频繁（HTTP 429）",
     }
     message = messages.get(status, "服务端错误（HTTP %d）" % status)
@@ -268,12 +256,12 @@ def resolve_device(
                               kind="rejected")
         selected = by_name[0]
 
-    if selected.get("status") != "online":
-        raise RemoteError("离线：设备 %s 当前离线，最后心跳 %s" % (
-            selected["device_id"], selected.get("last_seen") or "未知"), kind="offline")
     if selected.get("enabled") is not True:
         raise RemoteError("设备 %s 已被禁用，未下发任务" % selected["device_id"],
                           kind="permission_error")
+    if selected.get("status") != "online":
+        raise RemoteError("离线：设备 %s 当前离线，最后心跳 %s" % (
+            selected["device_id"], selected.get("last_seen") or "未知"), kind="offline")
     info = selected.get("info")
     if info is not None and not isinstance(info, dict):
         raise RemoteError("设备信息响应格式错误：info 不是对象", kind="protocol_error")
@@ -1544,7 +1532,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         elif args.cmd == "windesk":
             _load_sibling("windesk_client").run(args, argparse.Namespace(
                 resolve_device=resolve_device, request_json=request_json, RemoteError=RemoteError,
-                _http_error=_http_error, dump_json=dump_json))
+                _http_error=_http_error, publish=_atomic_publish, dump_json=dump_json))
         elif args.cmd == "context":
             device = resolve_device(args.base, args.token, args.device_id)
             dump_json({"target": _device_target(device), "execution": (device.get("info") or {}).get("execution")})

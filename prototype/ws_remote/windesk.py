@@ -51,7 +51,7 @@ class WinDesk:
             return {"error": "请使用内置 WinDesk 的 Windows 普通交互会话"}
         with self._state:
             if self._proc and self._proc.poll() is None:
-                return {"error": "请使用已打开的 WinDesk 窗口"}
+                return {"ok": True, "already_open": True}
             self._image = None
             try:
                 self._proc = subprocess.Popen(

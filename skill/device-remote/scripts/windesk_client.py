@@ -5,7 +5,6 @@ import hashlib
 import os
 from pathlib import Path
 import struct
-import tempfile
 
 
 def need(condition, code):
@@ -44,17 +43,6 @@ def unpack(private, result):
         "IMAGE_INVALID",
     )
     return data
-
-
-def save_new(out, data):
-    with tempfile.NamedTemporaryFile(dir=out.parent, prefix=".windesk-", delete=False) as f:
-        try:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-            os.link(f.name, out)
-        finally:
-            os.unlink(f.name)
 
 
 def register(sub):
@@ -100,7 +88,8 @@ def run(args, api):
         result = send(op=op)
     elif op == "shot":
         try:
-            out = args.out.expanduser().absolute()
+            path = args.out.expanduser()
+            out = path.parent.resolve(strict=True) / path.name
             need(
                 out.suffix.lower() == ".png" and out.parent.is_dir() and not os.path.lexists(out),
                 "OUTPUT_NEW_PNG_ONLY",
@@ -118,7 +107,7 @@ def run(args, api):
                 chunks.append(chunk["image"])
             shot["image"] = "".join(chunks)
             data = unpack(private, shot)
-            save_new(out, data)
+            api.publish(out.parent, out, data, overwrite=False)
             result.update({k: shot[k] for k in ("width", "height", "clientWidth", "clientHeight")})
             result["path"] = str(out)
         except ImportError as exc:

@@ -150,10 +150,8 @@ internal static partial class WinDesk
     {
         return "0x" + h.ToInt64().ToString("X");
     }
-    static object Info(IntPtr h, Process p)
+    static object Info(IntPtr h, Process p, Rect r)
     {
-        Rect r;
-        Need(GetClientRect(h, out r), "SIZE");
         return new
         {
             pid = p.Id,
@@ -167,14 +165,16 @@ internal static partial class WinDesk
             maximized = IsZoomed(h)
         };
     }
-    static Rect Check(IntPtr h, Process p, string stamp, bool interact, int width, int height)
+    // Called once per desktop check. Revalidate after blocking work or changes of focus.
+    static Rect CheckWindow(Choice c, bool interact, Rect expected)
     {
-        Need(Active(), "DESKTOP");
-        Need(!p.HasExited && p.SessionId == session && Owner(h) == p.Id && (stamp == "" || stamp == Stamp(p)), "OWNER");
+        var p = c.process;
+        var h = c.handle;
+        Need(!p.HasExited && p.SessionId == session && Owner(h) == p.Id && c.stamp == Stamp(p), "OWNER");
         Need(Visible(h) && !IsIconic(h) && (!interact || IsWindowEnabled(h)), "VISIBLE");
         Rect r;
         Need(GetClientRect(h, out r) && r.r > 0 && r.b > 0 && r.r < 20000 && r.b < 20000, "SIZE");
-        Need(width == 0 || (width == r.r && height == r.b), "RESIZED");
+        Need(expected.r == 0 || (expected.r == r.r && expected.b == r.b), "RESIZED");
         return r;
     }
     static void Hit(IntPtr h, Process p, Pt pt)
@@ -189,8 +189,10 @@ internal static partial class WinDesk
         foreach (int key in new[] { 1, 2, 4, 5, 6, 16, 17, 18, 91, 92 })
             Need((GetAsyncKeyState(key) & 0x8000) == 0, "BUSY");
     }
-    static void Click(IntPtr h, Process p, int x, int y, Rect r, string hash)
+    static void Click(Choice c, int x, int y, Rect r, string hash)
     {
+        var h = c.handle;
+        var p = c.process;
         Need(x >= 0 && y >= 0 && x < r.r && y < r.b, "POINT");
         Pt pt = new Pt { x = x, y = y };
         Need(ClientToScreen(h, ref pt), "POINT");
@@ -199,11 +201,10 @@ internal static partial class WinDesk
         Hit(h, p, pt);
         var first = PointTarget(AutomationElement.FromHandle(h), p.Id, pt, hash);
         Need(first.Current.ControlType == ControlType.Button, "BUTTON_ONLY");
-        Guard();
+        Guard(c, r);
         Need(SetCursorPos(pt.x, pt.y), "POINT");
         Thread.Sleep(70);
-        Check(h, p, "", true, r.r, r.b);
-        RequirePhysical();
+        Guard(c, r);
         Pt now;
         Pt again = new Pt { x = x, y = y };
         Need(GetCursorPos(out now) && ClientToScreen(h, ref again) && now.x == pt.x && now.y == pt.y && again.x == pt.x && again.y == pt.y, "MOVED");
@@ -216,8 +217,7 @@ internal static partial class WinDesk
         var pair = new Input[2];
         pair[0].mouse.flags = 2;
         pair[1].mouse.flags = 4;
-        Guard();
-        Check(h, p, "", true, r.r, r.b);
+        Guard(c, r);
         again = new Pt { x = x, y = y };
         Need(ClientToScreen(h, ref again) && again.x == pt.x && again.y == pt.y, "MOVED");
         Need(GetCursorPos(out now) && now.x == pt.x && now.y == pt.y, "MOVED");
@@ -243,8 +243,10 @@ internal static partial class WinDesk
         }
         Need(false, "NO_HIT");
     }
-    static void Invoke(IntPtr h, Process p, string hash, Rect r)
+    static void Invoke(Choice c, string hash, Rect r)
     {
+        var h = c.handle;
+        var p = c.process;
         var root = AutomationElement.FromHandle(h);
         var condition = new AndCondition(new PropertyCondition(AutomationElement.ProcessIdProperty, p.Id),
             new PropertyCondition(AutomationElement.IsInvokePatternAvailableProperty, true),
@@ -267,9 +269,8 @@ internal static partial class WinDesk
         Pt pt = new Pt { x = (int)Math.Round(q.X), y = (int)Math.Round(q.Y) };
         RequirePointHit(root, match, pt, p.Id);
         Need(!match.Current.IsPassword && match.Current.IsEnabled && !match.Current.IsOffscreen && match.Current.ProcessId == p.Id && Sha(Encoding.UTF8.GetBytes(match.Current.Name)) == hash, "NO_HIT");
-        Check(h, p, "", true, r.r, r.b);
+        Guard(c, r);
         Hit(h, p, pt);
-        Guard();
         ((InvokePattern)pattern).Invoke();
     }
     static AutomationElement PointTarget(AutomationElement root, int pid, Pt pt, string hash)
@@ -298,8 +299,10 @@ internal static partial class WinDesk
         }
         throw new InvalidOperationException("OWNER");
     }
-    static object Shot(IntPtr h, Process p, Rect r, string publicKey, int limit)
+    static object Shot(Choice c, Rect r, string publicKey, int limit)
     {
+        var h = c.handle;
+        var p = c.process;
         Need((long)r.r * r.b <= 16000000, "SIZE");
         using (var b = new Bitmap(r.r, r.b, PixelFormat.Format24bppRgb))
         {
@@ -312,7 +315,7 @@ internal static partial class WinDesk
                 }
                 finally { g.ReleaseHdc(dc); }
             }
-            Check(h, p, "", false, r.r, r.b);
+            Guard(c, r);
             bool changed = false;
             int first = b.GetPixel(0, 0).ToArgb();
             for (int y = 0; !changed && y < r.b; y += Math.Max(1, r.b / 64))
@@ -388,13 +391,18 @@ internal static partial class WinDesk
     static Rect size;
     static long frameExpires;
 
-    static void Guard()
+    static void RequireSession()
     {
         RequirePhysical();
-        Choice c = selected;
-        Need(!closed && c != null && clock.ElapsedMilliseconds < expires, "NOT_SHARED");
-        Check(c.handle, c.process, c.stamp, true, 0, 0);
+        Need(!closed && clock.ElapsedMilliseconds < expires, "NOT_SHARED");
+    }
+    static Rect Guard(Choice c, Rect expected)
+    {
+        RequireSession();
+        Need(c != null && c == selected, "NOT_SHARED");
+        Rect current = CheckWindow(c, true, expected);
         Need(c.handle == GetForegroundWindow(), "FOREGROUND_REQUIRED");
+        return current;
     }
     static void ConsumeFrame(string id, long now)
     {
@@ -404,34 +412,33 @@ internal static partial class WinDesk
     }
     static object Dispatch(Request req)
     {
-        RequirePhysical();
-        Need(!closed && clock.ElapsedMilliseconds < expires, "NOT_SHARED");
         var c = selected;
         if (req.op == "status")
         {
+            RequireSession();
             if (c == null)
                 return new
                 {
                     ok = true,
                     state = "selecting"
                 };
-            Check(c.handle, c.process, c.stamp, false, 0, 0);
+            var current = CheckWindow(c, false, new Rect());
             return new
             {
                 ok = true,
                 state = "sharing",
                 controls = controls,
-                window = Info(c.handle, c.process),
+                window = Info(c.handle, c.process, current),
                 remaining = Math.Max(0, (expires - clock.ElapsedMilliseconds) / 1000)
             };
         }
-        Guard();
+        Rect observed = Guard(c, new Rect());
         if (req.op == "shot")
         {
             frame = null;
-            size = Check(c.handle, c.process, c.stamp, true, 0, 0);
-            var output = Shot(c.handle, c.process, size, req.key, req.limit);
-            Guard();
+            size = observed;
+            var output = Shot(c, size, req.key, req.limit);
+            Guard(c, size);
             frame = Guid.NewGuid().ToString("N");
             frameExpires = clock.ElapsedMilliseconds + 30000;
             return new
@@ -442,12 +449,12 @@ internal static partial class WinDesk
             };
         }
         ConsumeFrame(req.frame, clock.ElapsedMilliseconds);
-        Check(c.handle, c.process, c.stamp, true, size.r, size.b);
+        Need(observed.r == size.r && observed.b == size.b, "RESIZED");
         Need(!String.IsNullOrEmpty(req.key) && req.key.Length == 64 && req.key != Sha(new byte[0]), "BUTTON_NAME_REQUIRED");
         if (req.op == "invoke")
-            Invoke(c.handle, c.process, req.key, size);
+            Invoke(c, req.key, size);
         else if (req.op == "click")
-            Click(c.handle, c.process, req.x, req.y, size, req.key);
+            Click(c, req.x, req.y, size, req.key);
         else
             Need(false, "OP");
         return new
@@ -581,7 +588,7 @@ internal static partial class WinDesk
                     var c = selected;
                     if (c == null)
                         return;
-                    Check(c.handle, c.process, c.stamp, false, 0, 0);
+                    CheckWindow(c, false, new Rect());
                     note.Text = (controls ? "可点击按钮" : "仅查看") + " · " + left / 1000 + " 秒 · " +
                       (c.handle == GetForegroundWindow() ? "共享中" : "请切换至目标窗口") + "\n" + c.title;
                 }

@@ -10,7 +10,6 @@ import io
 import json
 import os
 import socket
-import sys
 import tempfile
 import unittest
 import urllib.error
@@ -167,6 +166,7 @@ class ResolveDeviceTests(unittest.TestCase):
             (devices_response(), "not_found"),
             (devices_response(dict(DEVICE, status="offline")), "offline"),
             (devices_response(dict(DEVICE, enabled=False)), "permission_error"),
+            (devices_response(dict(DEVICE, enabled=False, status="offline")), "permission_error"),
         ]
         for response, kind in cases:
             with self.subTest(kind=kind):
@@ -198,7 +198,71 @@ class ResolveDeviceTests(unittest.TestCase):
         }
         for status, kind in expected.items():
             with self.subTest(status=status):
-                self.assertEqual(remote._http_error(status, {"error": "x"}).kind, kind)
+                error = "device offline" if status == 409 else "x"
+                self.assertEqual(remote._http_error(status, {"error": error}).kind, kind)
+
+    def test_conflict_is_not_always_offline(self):
+        for obj, kind in [
+            ({"error_code": "device_offline", "error": "offline"}, "offline"),
+            ({"error": "设备离线：dev-123"}, "offline"),
+            ({"error": "该显示名已被使用"}, "conflict"),
+            ({"error": "request key reused with different data"}, "conflict"),
+            ({"error": "WinDesk requires an interactive desktop"}, "unavailable"),
+            ({"error_code": "windesk_unavailable"}, "unavailable"),
+            ({"error_code": "desktop_unavailable"}, "unavailable"),
+        ]:
+            with self.subTest(obj=obj):
+                error = remote._http_error(409, obj)
+                self.assertEqual(error.kind, kind)
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(SystemExit):
+                    remote.handle_http_error(409, obj)
+                self.assertEqual("离线" in stderr.getvalue(), kind == "offline")
+
+    def test_unrelated_400_does_not_blame_command_allowlist(self):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit):
+            remote.handle_http_error(400, {"error": "invalid display name"})
+        self.assertNotIn("白名单", stderr.getvalue())
+        self.assertIn("invalid display name", stderr.getvalue())
+
+
+class WinDeskOutputTests(unittest.TestCase):
+    def test_non_hardlink_volume_and_name_collision(self):
+        client = remote._load_sibling("windesk_client")
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / "sample.png"
+            argv = ["windesk", "shot", DEVICE["device_id"], "--out", str(destination)]
+            response = {
+                "ok": True,
+                "frame": "d" * 32,
+                "blocks": 1,
+                "shot": {
+                    "width": 3,
+                    "height": 2,
+                    "clientWidth": 3,
+                    "clientHeight": 2,
+                    "image": "sample",
+                },
+            }
+            with (
+                mock.patch.object(client, "shot_key", return_value=(None, "dummy")),
+                mock.patch.object(client, "unpack", return_value=b"verified"),
+                mock.patch.object(
+                    remote,
+                    "request_json",
+                    side_effect=[devices_response(DEVICE), (200, response), devices_response(DEVICE)],
+                ),
+                mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "unsupported")),
+                mock.patch.dict(os.environ, REMOTE_TOKEN="local-test", REMOTE_SERVER="http://127.0.0.1"),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                remote.main(argv)
+                with self.assertRaises(SystemExit):
+                    remote.main(argv)
+            self.assertEqual(destination.read_bytes(), b"verified")
+            self.assertEqual(list(Path(folder).iterdir()), [destination])
 
 
 class ExecReceiptTests(CliCase):
@@ -327,7 +391,7 @@ class ExecReceiptTests(CliCase):
         for status, kind in expected.items():
             with self.subTest(status=status):
                 with mock.patch.object(remote, "request_json", side_effect=[
-                    devices_response(DEVICE), (status, {"error": "mock"}),
+                    devices_response(DEVICE), (status, {"error": "设备离线：dev-test" if status == 409 else "mock"}),
                 ]):
                     receipt, code = self.json_receipt(args)
                 self.assertEqual(receipt["status"], kind)

@@ -40,7 +40,7 @@ python3 scripts/remote.py register-confirm user@example.com <6位验证码> 'Str
 ## 网络与 TLS 前置检查（连不上先看这里）
 
 - 服务端地址没有内置默认值：由 `config.local.json` 的 `server` 或 `REMOTE_SERVER` 提供；文档示例统一写作 `https://hub.example.com`（设备端为 `wss://hub.example.com/ws`）。
-- 本 skill 脚本只用 Python 3 标准库，但 HTTPS 依赖 Python/系统的 OpenSSL。**Windows 推荐 Python 3.13+（OpenSSL 3.5.x）或 Anaconda Python（3.11.15 + OpenSSL 3.5.5）**；用 `python -c "import ssl; print(ssl.OPENSSL_VERSION)"` 确认。不要降级到 OpenSSL 3.0.x（`libssl-3.dll`），那是已知会随机握手失败的栈。
+- HTTPS 依赖 Python 或系统提供的 OpenSSL。**Windows 推荐 Python 3.13+（OpenSSL 3.5.x）或 Anaconda Python（3.11.15 + OpenSSL 3.5.5）**；用 `python -c "import ssl; print(ssl.OPENSSL_VERSION)"` 确认。不要降级到 OpenSSL 3.0.x（`libssl-3.dll`），那是已知会随机握手失败的栈。
 - 设备端官方单文件程序已内置 OpenSSL 3.5.5（Windows 随包 `libssl-3-x64.dll` / `libcrypto-3-x64.dll`），无需单独安装或删除 DLL；自编译时必须用 Anaconda Python 并带上这两个 DLL。
 - 典型失败：`ConnectionResetError [WinError 64/10054]`、`ssl.SSLError`、`Tunnel connection failed: 502`、设备持续 offline。先查 OpenSSL 版本，再查网络/代理是否放行 `hub.example.com:443`；代理拦截该域名时任何版本都连不上。
 - token 错误是 401、设备离线是 409；出现上述 TLS/网络报错时不要误判为 token 问题。
@@ -53,6 +53,7 @@ python3 scripts/remote.py register-confirm user@example.com <6位验证码> 'Str
 | `work` | `work batch health dev-a dev-b --key 本次编号` | 持久异步任务、定时巡检、依赖和事件，见 [WORK.md](WORK.md) |
 | `diff` / `sync` | `diff SOURCE DEST [--from DEV] [--to DEV] [--include REL]` | 先比较再按需同步，不删除目标独有文件，见 [SYNC.md](SYNC.md) |
 | `exec` | `exec [--expect-hostname HOST] <设备ID或名称> -- <命令> [参数...]` | `--` 后为设备命令；统一回执含 stdout/退出码/双耗时；超时返回 task_id；失败非零退出 |
+| `windesk` | `windesk status dev-xxxx` | 查看共享状态。截图和具名按钮操作见 [窗口验证](WINDESK.md) |
 | `context` | `context dev-xxxx` | 查看账号、权限、会话和当前支持的模式 |
 | `upload` / `download` | `upload dev-xxxx 远端文件 本地文件` | 大文件首选，下载参数顺序相同。支持进度、校验、断点续传 |
 | `start` | `start --timeout 1800 dev-xxxx -- 命令 参数` | 后台任务，返回 job_id |
@@ -103,7 +104,7 @@ python3 scripts/remote.py pull dev-xxxx 'C:\Users\user\Desktop\demo.txt' --overw
 
 | 级别 | 典型操作 | 处理 |
 |---|---|---|
-| 🟢 绿 | 只读：cat/head/tail/ls/pwd/ps、状态与磁盘网络查询 | 直接执行，按三段式回执 |
+| 🟢 绿 | 只读：cat/head/tail/ls/pwd/ps、状态与磁盘网络查询 | 直接执行，返回查询结果 |
 | 🟡 黄 | 覆盖/移动文件、写非登记目录、改配置、装依赖；`pull --overwrite` 覆盖本地同名文件 | 范围或影响尚未明确时先说明并取得同意，不得扩大范围 |
 | 🔴 红 | 删除、关机重启、写系统目录（/etc、/usr、/System、C:\Windows）、不可逆批量、清空日志/数据库 | 强制二次确认，见下 |
 
@@ -112,26 +113,17 @@ python3 scripts/remote.py pull dev-xxxx 'C:\Users\user\Desktop\demo.txt' --overw
 1. 不下发，先展示文案，必须含**对象 + 数量**，例：「即将在 dev-xxxx 删除 3 个文件：/data/a.log、/data/b.log、/data/c.tmp。不可逆，请回复「确认」或「取消」。」
 2. 只认字面「确认」/「取消」（"好""OK""嗯"一律不算）。
 3. 单次确认自发出起有效 10 分钟。批量计划以服务端返回的剩余时间为准，批准后排队不再计入确认时限。超时不下发，回执「已超时取消」。
-4. 取消或超时不下发；确认后立即执行并三段式回执。
+4. 取消或超时不下发。确认后只执行已批准的清单，按请求汇总结果。
 
 多台设备或同一设备的多步操作，可用 `plan` 预览，列明每台设备的 ID、主机名、操作、对象数量及影响。收到对整个清单的「确认」后，向 `decide` 提交原计划 ID 和摘要。用户逐台明确选择「确认」或「取消」时，可用重复的 `--only 设备ID` 仅提交已批准的设备。不得把部分同意视为全部批准。单台设备只批准其中部分步骤时，应重新预览缩小后的计划。范围扩大或变更需重新确认。旧 Hub 不支持计划时沿用逐台确认。只自动重试明确未下发的离线项。普通查询无需建立审批计划。
 
 对启用本地策略的容器设备，仅在已获该项写入授权后使用 `--ack-risk` 传递黄色操作确认。用户已批准的计划会在下发指定步骤时传递该确认。设备端的高风险确认与系统权限仍需满足。
 
-## 回执格式（按用户请求汇总）
+## 结果与异常
 
-同一次操作的分块、轮询和重试合并汇总。批量操作逐台标明结果。
+普通查询直接回答。分块、轮询和重试合并汇总，批量操作逐台列出结果。区分已提交、已完成和结果未知。保留命令行的结构化回执，需要追踪时附上任务编号和设备。报告失败时说明具体原因。不要输出 token 或设备私钥。
 
-1. **做了什么**：一句话说明操作 + 设备/工具。
-2. **对象 + 数量**：设备 ID、文件/进程等对象与数量。
-3. **失败原因 + ≤2 条建议**：有失败才给，最多 2 条可执行建议；无失败写「无失败」。
-
-`exec` / `pull` 的三段式说明必须同时保留结构化回执关键字段：任务编号、固定目标、状态；命令输出/退出码/双耗时，或文件源/目标/预期与实际字节数。不得只回“完成”，也不得把 token 或设备私钥写入回执。
-
-## 设备离线：零静默
-
-offline（status != online、下发返回 409、心跳超时）必须明确回「离线」+ 设备 ID + 最后心跳时间，
-绝不静默、不伪造结果、不说"已执行"。建议先查设备端进程/网络或用 `list` 复查。
+只有设备确实离线时才报告离线，附设备 ID 和可用的最后心跳时间。已禁用的设备标明禁用。HTTP 409 也可能表示显示名重复、计划冲突、版本不支持或缺少交互桌面。先看错误码和具体原因，不能仅凭 409 触发重试。
 
 ## 设备端程序（用户问"怎么装/怎么用"时）
 

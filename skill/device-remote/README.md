@@ -1,7 +1,7 @@
 # device-remote（远程设备控制 skill）
 
 一个通用的 Agent Skill，让 AI 助手通过远程控制服务端（hub）的 REST API 操作受控设备：
-列设备、查状态、下发命令、查长任务、安全拉取文件、创建/管理设备。纯 Python 标准库实现，
+列设备、查状态、下发命令、查长任务、安全拉取文件、管理设备，还可通过 [WinDesk](WINDESK.md) 验证本机用户共享的 Windows 窗口。
 兼容 Claude Code / Cursor / WorkBuddy。
 
 > 本技能只面向控制端：不连真机、不部署服务端、不读取设备私钥文件、不打印 token 明文。
@@ -12,9 +12,13 @@
 device-remote/
 ├── SKILL.md            # 技能说明（AI 读取的触发/配置/安全/回执规则）
 ├── README.md           # 本文件（安装与使用）
+├── WINDESK.md          # Windows 窗口验证
+├── WORK.md             # 异步任务
+├── SYNC.md             # 目录同步
 └── scripts/
     ├── remote.py       # 控制端 CLI
     ├── work.py         # 异步工作流
+    ├── windesk_client.py  # Windows 窗口验证
     ├── folder_sync.py  # 目录同步
     └── folder_transport.py  # 构建时从 transfer.py 加入分发包
 ```
@@ -86,7 +90,7 @@ python3 scripts/remote.py register-confirm user@example.com 123456 'Str0ng!Pass2
 ## 运行环境与 TLS / OpenSSL（重要）
 
 - **服务端地址由你的部署决定**：文档示例统一写作 `hub.example.com`；设备端填 `wss://<你的域名>/ws`。
-- **控制端 `remote.py`**：Python 3 + 标准库，无第三方依赖。Windows 上如果 TLS 握手失败，换用 **Python 3.13+（OpenSSL 3.5.x）** 或 **Anaconda Python（Python 3.11.15 + OpenSSL 3.5.5）**。查看版本：`python -c "import ssl; print(ssl.OPENSSL_VERSION)"`。
+- **控制端 `remote.py`**：常规操作使用 Python 3 标准库。只有 WinDesk 截图解密需要 `cryptography`。Windows 上如果 TLS 握手失败，换用 **Python 3.13+（OpenSSL 3.5.x）** 或 **Anaconda Python（Python 3.11.15 + OpenSSL 3.5.5）**。查看版本：`python -c "import ssl; print(ssl.OPENSSL_VERSION)"`。
 - **设备端单文件程序**：官方下载包已内置 OpenSSL 3.5.5（Windows 随包带 `libssl-3-x64.dll` / `libcrypto-3-x64.dll`），**无需另装，也不要删除随包 DLL**。不要自行用系统 Python 重打包：系统 Python 3.13.12 + OpenSSL 3.0.18（`libssl-3.dll`）在本链路会随机握手失败。
 - **典型症状**：`ConnectionResetError [WinError 64/10054]`、`ssl.SSLError`、`Tunnel connection failed: 502`、设备一直 offline。先确认 OpenSSL 版本，再确认网络出口/代理放行 `hub.example.com:443`；代理拦截该域名时任何版本都连不上。
 - **不要降级到 OpenSSL 3.0.x**：那正是会失败的栈；应升到 3.5.x 或直接使用官方包。
@@ -143,7 +147,8 @@ python3 scripts/remote.py --json list
 ### 错误码提示
 
 - `401` → `auth_error`：控制 token 错误 → 检查 `REMOTE_TOKEN` / `--token`。
-- `403` → `permission_error`；`404` → `not_found`；`409` → `offline`，设备离线时附设备 ID。计划接口的 409 表示审批状态或设备身份冲突。
+- `403` 对应 `permission_error`，`404` 对应 `not_found`。
+- `409` 按原因区分设备离线（`offline`）、图形能力不可用（`unavailable`）和名称、请求或计划冲突（`conflict`）。
 - `400` → `rejected`；`429` → `rate_limited`；其它 HTTP 错误 → `http_error`。
 - 网络失败 → `connect_error`；传输/回执/执行超时 → `timeout`；缺字段或类型非法 → `protocol_error`。
 - 命令非零退出或设备返回 `ok=false` → `command_failed`，保留真实退出码（如有）。
@@ -163,9 +168,7 @@ python3 scripts/remote.py --json list
 
 ## 回执格式
 
-每次操作后按三段式回执：①做了什么 ②对象+数量 ③失败原因+≤2 条建议（无失败写"无失败"）。
-`exec` / `pull` 还必须保留任务编号、固定目标、状态及输出/退出码/双耗时或源/目标/字节数，不得只回“完成”。
-设备离线必须明确回复「离线」，零静默；token 与设备私钥不得进入日志或回执。
+普通查询直接返回结果。批量操作逐台汇总，提交异步任务时保留任务编号。需要完整执行信息时查看 `exec` 或 `pull` 的 `--json` 回执。设备离线时说明目标和最后心跳时间。不要在日志或回执中输出 token 或设备私钥。
 
 ## 设备端程序使用说明
 

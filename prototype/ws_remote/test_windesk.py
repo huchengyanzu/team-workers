@@ -135,6 +135,23 @@ class Protocol(unittest.TestCase):
             self.assertEqual(desk.request({"op": "status"})["state"], "unavailable")
             run.assert_called_once()
 
+    def test_reopening_picker_preserves_existing_session(self):
+        desk = WinDesk()
+        desk.installed = True
+        proc = Mock()
+        proc.poll.return_value = None
+        with (
+            patch("windesk.execution_context", return_value=CONTEXT),
+            patch("windesk.subprocess.Popen", return_value=proc) as start,
+        ):
+            self.assertEqual(desk.open_local(), {"ok": True})
+            self.assertEqual(desk.open_local(), {"ok": True, "already_open": True})
+            start.assert_called_once()
+            proc.kill.assert_not_called()
+            proc.stdin.write.assert_not_called()
+            desk.close()
+            proc.kill.assert_called_once()
+
     def test_no_share(self):
         desk = WinDesk()
         desk.installed = True
@@ -227,8 +244,16 @@ class Loopback(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             self.assertEqual((await api.route("POST", "/api/windesk", {}, body, {}, {})).status, 403)
+        cap = self.hub.conns[self.did].info["windesk"]
+        cap["interactive"] = False
+        rq = dict(body, arguments=dict(op="invoke", frame=FRAME, key="a" * 64))
+        reply = await api.route("POST", "/api/windesk", {}, rq, auth, {})
+        self.assertEqual(reply.status, 409)
+        self.assertEqual(json.loads(reply.body)["error_code"], "desktop_unavailable")
         self.hub.conns[self.did].info.pop("windesk")
-        self.assertEqual((await api.route("POST", "/api/windesk", {}, body, auth, {})).status, 409)
+        reply = await api.route("POST", "/api/windesk", {}, body, auth, {})
+        self.assertEqual(reply.status, 409)
+        self.assertEqual(json.loads(reply.body)["error_code"], "windesk_unavailable")
         self.assertFalse(self.proc.commands)
 
     @unittest.skipUnless(importlib.util.find_spec("cryptography"), "optional Skill image dependency")
