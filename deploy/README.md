@@ -8,8 +8,11 @@
 
 ```bash
 # 目录可自定义
-sudo mkdir -p /opt/team-workers
-sudo cp -a ./. /opt/team-workers/
+sudo mkdir -p /opt/team-workers/data /opt/team-workers/ui/downloads /opt/team-workers/deploy
+sudo cp -a prototype/ws_remote/. /opt/team-workers/
+sudo cp packaging/windows-{setup,launch}.ps1 /opt/team-workers/ui/downloads/
+sudo cp deploy/team-workers.service /opt/team-workers/deploy/
+sudo cp requirements.txt /opt/team-workers/
 cd /opt/team-workers
 
 python3 -m venv venv
@@ -24,7 +27,7 @@ ADMIN_EMAIL=admin@example.com
 ADMIN_PASSWORD=<强口令，至少 12 位，含大小写/数字/符号>
 CONTROL_TOKEN=<随机串，可用 python3 -c "import secrets;print(secrets.token_urlsafe(32))" 生成>
 RESEND_API_KEY=<可选，邮箱验证码用>
-TEAM_WORKERS_EMAIL_FROM=team-workers <no-reply@notify.example.com>
+TEAM_WORKERS_EMAIL_FROM='team-workers <no-reply@notify.example.com>'
 TEAM_WORKERS_EMAIL_REPLY_TO=support@example.com
 ```
 
@@ -37,9 +40,7 @@ TEAM_WORKERS_EMAIL_REPLY_TO=support@example.com
 
 ```bash
 set -a; source .env; set +a
-venv/bin/python server.py --db ./data/hub.db \
-  --admin-email "$ADMIN_EMAIL" --admin-pass "$ADMIN_PASSWORD" \
-  --control-token "$CONTROL_TOKEN" --cookie-secure
+venv/bin/python server.py --db ./data/hub.db --host 127.0.0.1 --ws-port 18765 --http-port 18766 --cookie-secure
 
 # 自检
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:18766/login.html
@@ -58,6 +59,8 @@ sudo systemctl enable --now team-workers.service
 把管理台与 API 反代到 `127.0.0.1:18766`，把设备 WebSocket 反代到
 `127.0.0.1:18765`，并在代理层启用 TLS。设备端填写的地址必须以 `/ws` 结尾
 （例如 `wss://<你的域名>/ws`）。
+
+大文件接口 `/api/transfer` 需允许至少 768 KiB 请求体和 90 秒上游等待时间。批量审批状态保存在 Hub 进程内，请保持单进程部署。先升级 Hub，再更新各设备端和 Skill。保留原来的 `.env`、数据库及设备密钥。旧设备不支持分块传输和显式执行模式。
 
 ## 5. 回滚
 

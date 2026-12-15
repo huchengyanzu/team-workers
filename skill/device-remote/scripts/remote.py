@@ -28,6 +28,9 @@ config.local.json 形如 {"server":"https://hub.example.com","token":"<token>"}�
 from __future__ import annotations
 
 import argparse
+import hashlib
+import re
+import stat
 import base64
 import binascii
 import errno
@@ -339,6 +342,8 @@ def _print_receipt(receipt: Dict[str, Any]) -> None:
         target.get("hostname") or "未知",
     ))
     print("状态：%s" % receipt.get("status"))
+    if "execution" in receipt:
+        print("执行环境", json.dumps(receipt["execution"], ensure_ascii=False))
     if "command" in receipt:
         print("命令：%s" % json.dumps(receipt.get("command"), ensure_ascii=False))
     if "source_path" in receipt:
@@ -492,6 +497,23 @@ def print_result(result: Any) -> None:
         print("错误：%s" % result["error"])
 
 
+def wait_for_task(args, obj):
+    task_id = _task_id(obj)
+    deadline = time.monotonic() + (args.timeout or 3600) + 30
+    while obj.get("state") in ("timeout", "queued", "dispatched"):
+        if time.monotonic() >= deadline:
+            raise RemoteError("等待超时，请续查 " + task_id, kind="timeout")
+        time.sleep(1)
+        status, obj = request_json(args.base, "GET", "/api/tasks/" + urllib.parse.quote(task_id, safe=""), args.token)
+        if status != 200:
+            raise _http_error(status, obj)
+        if _task_id(obj) != task_id:
+            raise RemoteError("任务 ID 不匹配")
+    if obj.get("state") == "failed" and isinstance(obj.get("result"), dict):
+        return {**obj, "state": "done"}
+    return obj
+
+
 def cmd_exec(args: argparse.Namespace) -> Dict[str, Any]:
     """解析目标并下发 exec，返回带机器、输出、退出码和双耗时的统一回执。"""
     started = time.monotonic()
@@ -541,18 +563,115 @@ def cmd_exec(args: argparse.Namespace) -> Dict[str, Any]:
             "tool": "exec",
             "arguments": {"command": command},
         }
+        if getattr(args, "timeout", None) is not None:
+            body["arguments"]["timeout"] = args.timeout
+        if getattr(args, "mode", "current") != "current":
+            if args.mode not in (device.get("info") or {}).get("execution", {}).get("modes", []):
+                raise RemoteError("设备当前不支持该权限或桌面模式", kind="rejected")
+            body["arguments"]["mode"] = args.mode
         status, obj = request_json(args.base, "POST", "/api/tasks", args.token, body=body)
         receipt["task_id"] = _task_id(obj, required=False)
         if status < 200 or status >= 300:
             raise _http_error(status, obj)
         receipt["task_id"] = _task_id(obj)
+        if getattr(args, "wait", False):
+            obj = wait_for_task(args, obj)
         result = _task_result(obj, receipt, "task_id", "exec")
+        if "execution" in result:
+            receipt["execution"] = result["execution"]
         _apply_exec_result(receipt, result)
     except RemoteError as exc:
         receipt["status"] = exc.kind
         receipt["error"] = str(exc)
     receipt["elapsed_ms"] = _elapsed_ms(started)
     return _emit_receipt(receipt, bool(args.json))
+
+
+
+def _timeout(value):
+    seconds = float(value)
+    if not 0 < seconds <= 86400:
+        raise argparse.ArgumentTypeError("超时应大于 0 且不超过 86400 秒")
+    return seconds
+
+
+def cmd_plan(args):
+    path = "/api/plans"
+    body = None
+    if args.cmd == "plan":
+        body = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        if not isinstance(body, dict) or set(body) != {"items"}:
+            raise RemoteError("计划必须是只含 items 数组的 JSON 对象")
+    else:
+        if not re.fullmatch(r"plan-[a-f0-9]{24}", args.plan_id):
+            raise RemoteError("无效的计划 ID")
+        path += "/" + args.plan_id
+        if args.cmd == "decide":
+            body = {"digest": args.digest, "decision": args.decision}
+    while True:
+        status, obj = request_json(args.base, "POST" if body is not None else "GET", path,
+                                   args.token, body=body)
+        if status != 200:
+            raise _http_error(status, obj)
+        if obj["state"] != "running" or not getattr(args, "wait", False):
+            dump_json(obj)
+            if obj["state"] == "finished" and any(r["state"] != "ok" for r in obj["results"]):
+                raise SystemExit(1)
+            return
+        body = None
+        time.sleep(1)
+
+
+def cmd_job(args):
+    device = resolve_device(args.base, args.token, args.device_id, args.expect_hostname)
+    tool = {"start": "start_job", "job": "query_job", "cancel": "cancel_job"}[args.cmd]
+    if args.cmd == "start":
+        if not args.command:
+            raise RemoteError("缺少要执行的命令")
+        fields = {"command": args.command, "timeout": args.timeout, "mode": args.mode}
+        if args.ack_risk:
+            fields["ack_risk"] = True
+    else:
+        fields = {"job_id": args.job_id}
+    follow = getattr(args, "follow", False)
+    if follow:
+        fields["cursor"] = {}
+    while True:
+        body = {"device_id": device["device_id"], "tool": tool, "arguments": fields}
+        status, obj = request_json(args.base, "POST", "/api/tasks", args.token, body=body)
+        if status != 200:
+            raise _http_error(status, obj)
+        result = _task_result(obj, obj, "task_id", tool)
+        if not result.get("ok"):
+            raise RemoteError(result.get("error", "任务失败"))
+        final = result.get("status") != "running" and not result.get("more")
+        if follow:
+            if "cursor" not in result:
+                raise RemoteError("设备版本不支持实时输出")
+            fields["cursor"] = result["cursor"]
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+            else:
+                for channel, stream in (("stdout", sys.stdout), ("stderr", sys.stderr)):
+                    chunk = base64.b64decode(result[channel + "_b64"], validate=True)
+                    stream.buffer.write(chunk)
+                    stream.flush()
+            if not final:
+                if not result.get("more"):
+                    time.sleep(0.8)
+                continue
+        if not follow or not args.json:
+            for key in ("stdout_b64", "stderr_b64"):
+                result.pop(key, None)
+            receipt = {"target": _device_target(device), "task_id": obj["task_id"], **result}
+            if follow:
+                print(json.dumps(receipt, ensure_ascii=False), file=sys.stderr)
+            else:
+                dump_json(receipt)
+        if result.get("status") in ("failed", "timeout") or (
+                result.get("status") == "cancelled" and args.cmd != "cancel"):
+            raise SystemExit(1)
+        return
 
 
 def cmd_task(args: argparse.Namespace) -> None:
@@ -625,6 +744,120 @@ def cmd_delete(args: argparse.Namespace) -> None:
         dump_json(obj)
         return
     print("设备 %s 已删除。" % args.device_id)
+
+
+
+def _sha(stream, length=None):
+    h = hashlib.sha256()
+    while length is None or length:
+        data = stream.read(1048576 if length is None else min(length, 1048576))
+        if not data:
+            if length:
+                raise RemoteError("文件长度变化")
+            break
+        h.update(data)
+        if length is not None:
+            length -= len(data)
+    return h.hexdigest()
+
+
+def cmd_transfer(args):
+    device = resolve_device(args.base, args.token, args.device_id, args.expect_hostname)
+    target = _device_target(device)
+    started = time.monotonic()
+    def send(op, **fields):
+        body = {"device_id": device["device_id"], "arguments": {"op": op, "path": args.path, "ack_risk": args.ack_risk, **fields}}
+        for attempt in range(4):
+            try:
+                status, obj = request_json(args.base, "POST", "/api/transfer", args.token, body=body, timeout=90)
+            except RemoteError as exc:
+                if attempt == 3 or exc.kind not in ("timeout", "connect_error"):
+                    raise
+            else:
+                if status == 200:
+                    if not isinstance(obj, dict) or obj.get("ok") is not True:
+                        raise RemoteError(str(obj.get("error", "传输失败")) if isinstance(obj, dict)
+                                          else "无效的传输响应")
+                    return obj
+                if status not in (502, 503, 504) or attempt == 3:
+                    raise _http_error(status, obj)
+            time.sleep(0.5 * 2**attempt)
+
+    def progress(count):
+        if not args.json and not args.quiet:
+            print(f"\r{count}/{size} bytes {100*count/max(size, 1):.1f}%", end="", file=sys.stderr, flush=True)
+
+    local = Path(args.local_file).expanduser()
+    if args.cmd == "upload":
+        with local.open("rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            digest = _sha(f)
+            meta = {"size": size, "sha256": digest, "overwrite": args.overwrite}
+            state = send("begin", restart=args.restart, **meta)
+            offset = resumed = state["offset"]
+            if not state.get("complete"):
+                f.seek(0)
+                if not 0 <= offset <= size or _sha(f, offset) != state["prefix"]:
+                    raise RemoteError("远端分块与本地文件不匹配，请使用 --restart")
+                progress(offset)
+                while offset < size:
+                    data = f.read(min(size - offset, 512 * 1024))
+                    if not data:
+                        raise RemoteError("本地文件已变化")
+                    reply = send("append", offset=offset, content_b64=base64.b64encode(data).decode("ascii"),
+                                 chunk_sha256=hashlib.sha256(data).hexdigest(), **meta)
+                    offset += len(data)
+                    if reply.get("offset") != offset:
+                        raise RemoteError("远端偏移不匹配")
+                    progress(offset)
+                state = send("commit", **meta)
+            if not state.get("complete") or state.get("sha256") != digest:
+                raise RemoteError("远端 SHA-256 校验失败")
+    else:
+        if local.exists() and not args.overwrite:
+            raise RemoteError("本地目标已存在，覆盖请指定 --overwrite")
+        meta = send("stat")
+        size, digest = meta["size"], meta["sha256"]
+        if type(size) is not int or not 0 <= size <= 128 * 1024**3 or not re.fullmatch("[a-f0-9]{64}", digest):
+            raise RemoteError("无效的远端文件信息")
+        part = local.with_name("." + local.name + "." + digest + ".tw-part")
+        try:
+            fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
+        except FileExistsError:
+            st = part.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise RemoteError("临时路径不是独立普通文件")
+            fd = os.open(part, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+            if not os.path.samestat(st, os.fstat(fd)):
+                os.close(fd)
+                raise RemoteError("临时文件变化")
+        with os.fdopen(fd, "r+b") as f:
+            if args.restart:
+                f.truncate(0)
+            offset = resumed = f.seek(0, os.SEEK_END)
+            progress(offset)
+            while offset < size:
+                reply = send("read", version=meta["version"], offset=offset)
+                data = base64.b64decode(reply["content_b64"], validate=True)
+                if (reply["offset"] != offset or not 0 < len(data) <= min(512 * 1024, size-offset)
+                        or hashlib.sha256(data).hexdigest() != reply["sha256"]):
+                    raise RemoteError("分块校验失败")
+                f.write(data)
+                offset += len(data)
+                progress(offset)
+            f.seek(0)
+            if offset != size or _sha(f) != digest:
+                raise RemoteError("本地 SHA-256 校验失败，请使用 --restart")
+            os.fsync(f.fileno())
+        if args.overwrite:
+            os.replace(part, local)
+        else:
+            os.link(part, local)
+            part.unlink()
+    if not args.json and not args.quiet:
+        print(file=sys.stderr)
+    dump_json({"ok": True, "target": target, "path": args.path, "size": size,
+               "sha256": digest, "resumed_bytes": resumed, "elapsed_ms": int((time.monotonic()-started)*1000)})
 
 
 def cmd_file(args: argparse.Namespace) -> None:
@@ -1126,16 +1359,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_regc.add_argument("code", help="邮箱收到的 6 位验证码")
     p_regc.add_argument("password", help="登录密码（需满足强度要求）")
 
+    preview = sub.add_parser("plan", help="预览多设备操作计划，有效期 10 分钟")
+    preview.add_argument("file")
+    for op in ("decide", "report"):
+        plan = sub.add_parser(op, help="确认或取消计划" if op == "decide" else "查看每台设备的结果")
+        plan.add_argument("plan_id")
+        plan.add_argument("--wait", action="store_true")
+        if op == "decide":
+            plan.add_argument("digest")
+            plan.add_argument("decision", choices=("确认", "取消"))
+
+    context = sub.add_parser("context", help="查看设备权限、会话和可用模式")
+    context.add_argument("device_id")
     sub.add_parser("list", help="列出所有设备（ID/名称/平台/状态/最后心跳）")
 
     p_exec = sub.add_parser("exec", help="下发 exec：exec [--expect-hostname HOST] <设备ID或名称> -- <命令>")
     p_exec.add_argument("--expect-hostname", default=None,
                         help="期望主机名，精确匹配 info.hostname，不匹配则拒发")
+    p_exec.add_argument("--timeout", type=_timeout, help="设备执行时限（秒），不改变 HTTP 同步等待时限")
+    p_exec.add_argument("--wait", action="store_true", help="同步等待结束后按 task_id 续查")
+    p_exec.add_argument("--mode", choices=("current", "normal", "admin", "desktop"), default="current")
     p_exec.add_argument("device_id", help="目标设备 ID 或唯一显示名")
     # REMAINDER 捕获 -- 之后的所有内容，使 -la 这类以 - 开头的参数不被当成脚本选项。
     p_exec.add_argument("command", nargs=argparse.REMAINDER, help="命令名 + 参数（用 -- 分隔）")
     p_exec.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="输出统一 JSON 回执（也可放在子命令前）")
+
+    for op in ("upload", "download"):
+        pf = sub.add_parser(op, help="分块传输、断点续传并校验 SHA-256")
+        pf.add_argument("device_id")
+        pf.add_argument("path", help="设备文件路径")
+        pf.add_argument("local_file", help="本地文件路径")
+        pf.add_argument("--expect-hostname")
+        pf.add_argument("--overwrite", action="store_true")
+        pf.add_argument("--restart", action="store_true", help="放弃此前传输进度")
+        pf.add_argument("--quiet", action="store_true")
+        pf.add_argument("--ack-risk", action="store_true", help="确认容器写入风险")
 
     p_pull = sub.add_parser("pull", help="安全拉取设备文件到 ~/Downloads")
     p_pull.add_argument("--expect-hostname", default=None,
@@ -1148,6 +1407,20 @@ def build_parser() -> argparse.ArgumentParser:
                         help="显式确认覆盖同名本地文件；默认冲突并中止")
     p_pull.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="输出统一 JSON 回执（也可放在子命令前）")
+
+    for op in ("start", "job", "cancel"):
+        job = sub.add_parser(op, help={"start": "后台启动", "job": "查询任务、跟踪输出", "cancel": "取消任务"}[op])
+        job.add_argument("--expect-hostname")
+        job.add_argument("device_id")
+        if op == "start":
+            job.add_argument("--mode", choices=("current", "normal", "admin", "desktop"), default="current")
+            job.add_argument("--timeout", type=_timeout, default=3600)
+            job.add_argument("--ack-risk", action="store_true")
+            job.add_argument("command", nargs=argparse.REMAINDER)
+        else:
+            job.add_argument("job_id")
+            if op == "job":
+                job.add_argument("--follow", action="store_true")
 
     p_task = sub.add_parser("task", help="查询长任务结果：task <task_id>")
     p_task.add_argument("task_id", help="任务 ID")
@@ -1238,12 +1511,21 @@ def main(argv: Optional[List[str]] = None) -> None:
             cmd_register(args)
         elif args.cmd == "register-confirm":
             cmd_register_confirm(args)
+        elif args.cmd in ("plan", "decide", "report"):
+            cmd_plan(args)
+        elif args.cmd == "context":
+            device = resolve_device(args.base, args.token, args.device_id)
+            dump_json({"target": _device_target(device), "execution": (device.get("info") or {}).get("execution")})
         elif args.cmd == "list":
             cmd_list(args)
         elif args.cmd == "exec":
             cmd_exec(args)
+        elif args.cmd in ("upload", "download"):
+            cmd_transfer(args)
         elif args.cmd == "pull":
             cmd_pull(args)
+        elif args.cmd in ("start", "job", "cancel"):
+            cmd_job(args)
         elif args.cmd == "task":
             cmd_task(args)
         elif args.cmd == "create":
@@ -1258,7 +1540,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             cmd_file(args)
         else:
             parser.print_help()
-    except RemoteError as exc:
+    except (RemoteError, OSError, ValueError) as exc:
         fail(str(exc))
 
 

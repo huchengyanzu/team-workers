@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import stat
+import base64
 import hmac
 import json
 import locale
@@ -747,12 +748,11 @@ class Executor:
             self._sweep_finished_job_slots_locked()
             return {"active": self._active, "limit": self.max_concurrency}
 
-    @staticmethod
-    def _read_output_bytes(path: str) -> bytes:
+    def _read_output_bytes(self, path: str) -> bytes:
         """读子进程写到临时文件的输出；文件不存在（进程没写过）视为空。"""
         try:
             with open(path, "rb") as fh:
-                return fh.read()
+                return fh.read(self.max_output_bytes * 4 + 4)
         except FileNotFoundError:
             return b""
 
@@ -769,6 +769,8 @@ class Executor:
             return rejected
         try:
             limit = float(timeout) if timeout is not None else self.default_timeout
+            if not 0 < limit <= 86400:
+                return {"ok": False, "error": "timeout must be in (0, 86400] seconds"}
             started = time.monotonic()
             # 掉线根因修复：stdout/stderr 不再用 PIPE + communicate()。
             # Windows 上 `start /b`、`start cmd /c` 拉起的孙进程会继承管道写端；
@@ -861,6 +863,8 @@ class Executor:
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 
+        if timeout is not None and (type(timeout) not in (int, float) or not 0 < timeout <= 86400):
+            return {"ok": False, "error": "timeout must be in (0, 86400] seconds"}
         acquired, info = self._acquire_slot("start_job")
         if not acquired:
             # 队列行为：不排队。start_job 与 exec 共享同一并发预算，满则直接拒绝，
@@ -889,6 +893,7 @@ class Executor:
                 "cancelled": False,
                 "exit_code": None,
                 "note": "",
+                "guard": threading.RLock(),
                 "slot_held": True,  # Task #23：该 job 占用一个并发槽位，直到进程退出被回收
             }
         except Exception:
@@ -901,17 +906,33 @@ class Executor:
             raise
         with self._lock:
             self._jobs[job_id] = job
+        if limit is not None:
+            threading.Thread(target=self._watch_job, args=(job,), daemon=True).start()
         return {"ok": True, "job_id": job_id, "status": "running", "pid": proc.pid}
+
+    def _watch_job(self, job):
+        # Deadlines must hold even when the controller disconnects or never polls.
+        try:
+            job["proc"].wait(timeout=job["timeout"])
+        except subprocess.TimeoutExpired:
+            pass
+        self._finalize(job)
 
     # ---------- 工具 3：query_job ----------
 
     def _finalize(self, job: dict) -> None:
+        with job["guard"]:
+            self._finalize_locked(job)
+            if job["status"] != "running":
+                job.setdefault("ended_at", time.monotonic())
+
+    def _finalize_locked(self, job: dict) -> None:
         if job["status"] != "running":
             return
         proc: subprocess.Popen = job["proc"]
         code = proc.poll()
         if code is None and job.get("timeout") is not None:
-            if time.monotonic() - job["started_at"] > job["timeout"]:
+            if time.monotonic() - job["started_at"] >= job["timeout"]:
                 self._force_kill_tree(proc)
                 proc.wait()
                 code = proc.returncode
@@ -933,7 +954,7 @@ class Executor:
             try:
                 with open(path, "rb") as fh:
                     # Windows 上 job 输出按系统代码页写（cmd 常为 cp936），沿用统一解码兜底
-                    return decode_output(fh.read(), self.output_fallback_encoding)
+                    return decode_output(fh.read(self.max_output_bytes * 4 + 4), self.output_fallback_encoding)
             except FileNotFoundError:
                 return ""
 
@@ -941,13 +962,13 @@ class Executor:
         stderr, cut_err = truncate_text(read(job["stderr_path"]), self.max_output_bytes)
         return stdout, stderr, {"stdout": cut_out, "stderr": cut_err}
 
-    def query_job(self, job_id: str, *, caller="local") -> dict:
+    def query_job(self, job_id: str, *, caller="local", cursor=None) -> dict:
         with self._lock:
             job = self._jobs.get(job_id)
         if job is None or job["owner"] != caller:
             return {"ok": False, "error": "job 不存在：%s" % job_id}
         self._finalize(job)
-        elapsed_ms = int((time.monotonic() - job["started_at"]) * 1000)
+        elapsed_ms = int((job.get("ended_at", time.monotonic()) - job["started_at"]) * 1000)
         snapshot = {
             "ok": True,
             "job_id": job["job_id"],
@@ -957,7 +978,25 @@ class Executor:
             "exit_code": job["exit_code"],
             "note": job.get("note", ""),
         }
-        if job["status"] != "running":
+        if cursor is not None:
+            if not isinstance(cursor, dict):
+                return {"ok": False, "error": "invalid cursor"}
+            snapshot["cursor"] = {}
+            snapshot["more"] = False
+            for channel in ("stdout", "stderr"):
+                offset = cursor.get(channel, 0)
+                if type(offset) is not int or offset < 0:
+                    return {"ok": False, "error": "invalid cursor"}
+                with open(job[channel + "_path"], "rb") as f:
+                    if offset > os.fstat(f.fileno()).st_size:
+                        return {"ok": False, "error": "invalid cursor"}
+                    f.seek(offset)
+                    block = f.read(min(self.max_output_bytes, 65536))
+                    snapshot["cursor"][channel] = f.tell()
+                    snapshot["more"] |= bool(f.read(1))
+                    snapshot[channel + "_b64"] = base64.b64encode(block).decode("ascii")
+            snapshot["encoding"] = self.output_fallback_encoding
+        elif job["status"] != "running":
             stdout, stderr, cut = self._read_job_output(job)
             snapshot.update(stdout=stdout, stderr=stderr, truncated=cut)
         return snapshot
@@ -969,6 +1008,11 @@ class Executor:
             job = self._jobs.get(job_id)
         if job is None or job["owner"] != caller:
             return {"ok": False, "error": "job 不存在：%s" % job_id}
+        with job["guard"]:
+            return self._cancel_locked(job, job_id, caller)
+
+    def _cancel_locked(self, job, job_id, caller):
+        self._finalize(job)
         if job["status"] != "running":
             return self.query_job(job_id, caller=caller)
         proc: subprocess.Popen = job["proc"]
@@ -1092,7 +1136,7 @@ class McpServer:
                 result = self.executor.start_job(
                     arguments["command"], timeout=arguments.get("timeout"), caller=caller)
             elif name == "query_job":
-                result = self.executor.query_job(arguments["job_id"], caller=caller)
+                result = self.executor.query_job(arguments["job_id"], caller=caller, cursor=arguments.get("cursor"))
             elif name == "cancel_job":
                 result = self.executor.cancel_job(arguments["job_id"], caller=caller)
             else:

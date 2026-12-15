@@ -9,7 +9,7 @@
 
 高危红级令牌一次一密、60 秒过期、消费即焚。审计以 JSONL 落地到本地，
 只记录 command 的 sha256 前 16 位，不落原始命令全文（避免敏感参数入日志）。
-纯标准库实现，任何失败都调用方（device.py）降级 allow，不影响设备可用性。
+纯标准库实现。设备端配置策略时，初始化失败会暂停接收任务。
 """
 
 from __future__ import annotations
@@ -88,11 +88,13 @@ class DockerPolicy:
 
     def _classify(self, tool: str, arguments: dict) -> str:
         """确定性静态分级：green / yellow / red。"""
+        if tool == "transfer":
+            return "green" if arguments.get("op") in ("read", "stat") else "yellow"
         if tool in ("file_read", "file_list"):
             return "green"
         if tool == "file_write":
             return "yellow"
-        if tool == "exec":
+        if tool in ("exec", "start_job"):
             text = self._command_text(arguments)
             if not text or not text.strip():
                 return "red"  # 无法判断 → 红级兜底

@@ -74,6 +74,8 @@ app 的 Dock 图标正常显示；如 Dock 被系统设为自动隐藏，把鼠�
 **备用：不改 exe 直接写配置**。把 `dist/windows-setup.ps1` 与 exe 放同一目录，
 右键「使用 PowerShell 运行」，按提示填设备 ID 和私钥，脚本直接写 `device.json`，重启即上线。
 
+可选的 `windows-launch.ps1` 用于从本机切换会话，具体用法见 [Windows 权限与交互桌面](../skill/device-remote/README.md#windows-权限与交互桌面)。
+
 **自行重打**：在 Windows 上先 `python -m pip install pyinstaller websockets`，
 再 `python build_win.py`，产物覆盖 `dist/team-workers-device-win.exe`。
 

@@ -8,7 +8,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # 与三端唯一的第三方依赖保持一致；锁定版本便于 amd64 / arm64 复现
-RUN pip install --no-cache-dir websockets==12.0
+COPY requirements.txt /tmp/team-workers-requirements.txt
+RUN pip install --no-cache-dir -r /tmp/team-workers-requirements.txt
 
 WORKDIR /app
 
@@ -17,7 +18,7 @@ WORKDIR /app
 # 若把 ws_remote 源码平铺到 /app 会导致 import 失败。
 COPY prototype /app/prototype
 
-COPY docker-entrypoint.sh /app/entrypoint.sh
+COPY packaging/docker/docker-entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh && mkdir -p /config
 
 ENV PYTHONUNBUFFERED=1 \

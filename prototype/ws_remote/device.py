@@ -45,12 +45,16 @@ if str(PROTOTYPE_DIR) not in sys.path:
 from exec_server import (Executor, McpServer, check_parent_directories, private_directory, private_path,
                          user_data_dir, windows_trusted_path, write_private_text)  # noqa: E402
 from device_web import DeviceState, DeviceWebApi  # noqa: E402
+from transfer import transfer
+from execution_context import execution_context, mode_error
 from file_tools import FileTools  # noqa: E402
 from docker_policy import DockerPolicy  # noqa: E402
 
 
 def collect_info() -> dict:
     info = {
+        "transfer_version": 1,
+        "execution": execution_context(),
         "platform": platform.system(),
         "arch": platform.machine(),
         "hostname": platform.node(),
@@ -76,6 +80,8 @@ async def run(state: DeviceState, once: bool = False) -> None:
     """连接主循环。配置热更新：device_web 保存配置后会关闭当前 ws，
     本循环感知 generation 变化后用新配置重连；执行内核随 allowlist 重建。"""
     backoff = 1.0
+    server = None
+    generation = None
     while True:
         cfg = dict(state.config)
         if not cfg.get("server_url") or not cfg.get("device_id") or not cfg.get("key"):
@@ -85,7 +91,11 @@ async def run(state: DeviceState, once: bool = False) -> None:
                 return
             continue
         gen_at_start = state.generation
-        server = await asyncio.to_thread(build_server, cfg.get("allowlist"))
+        if server is None or generation != gen_at_start:
+            if server is not None:
+                await asyncio.to_thread(server.executor.shutdown)
+            server = await asyncio.to_thread(build_server, cfg.get("allowlist"))
+            generation = gen_at_start
         files = FileTools(cfg.get("allowed_roots") or [], virtual_root=cfg.get("host_root"))
         policy_mode = cfg.get("policy_mode") or "off"
         # 默认 off：完全不实例化策略，三端行为与引入本特性前逐字节一致
@@ -98,7 +108,12 @@ async def run(state: DeviceState, once: bool = False) -> None:
             try:
                 policy = DockerPolicy(policy_mode, audit_path=cfg.get("audit_path"))
             except Exception:
-                policy = None  # 策略初始化失败不影响设备主循环，降级为无策略
+                state.status = "offline"
+                state.error = "设备策略不可用，已暂停接收任务"
+                if once:
+                    return
+                await asyncio.sleep(5)
+                continue
         info = collect_info()
         if cfg.get("platform"):
             info["label"] = cfg["platform"]
@@ -149,6 +164,132 @@ async def run(state: DeviceState, once: bool = False) -> None:
                             except Exception:
                                 return
 
+                    active = set()
+
+                    async def handle_command(msg):
+                        task_id = msg.get("task_id")
+                        tool = msg.get("tool")
+                        arguments = msg.get("arguments") or {}
+                        if not isinstance(arguments, dict):
+                            # 畸形帧归一化为 {}：避免 .get 抛异常打断主循环；
+                            # 同时让策略按空参判红（exec 无 command），不降级 allow 绕过。
+                            arguments = {}
+
+                        # ---- 设备端本地策略钩子（服务端无感；容器端异常 fail-closed）----
+                        # 容器节点持有宿主 root，策略不可用时宁可拒绝/要求确认也不能放行：
+                        # 任何异常/空返回都不得降级为 allow。三端 policy=None 不进此分支。
+                        if policy is None:
+                            verdict = {"action": "allow", "risk": "green"}
+                        else:
+                            try:
+                                verdict = policy.check(tool, arguments)
+                                if not isinstance(verdict, dict):
+                                    raise ValueError("策略返回格式异常: %r" % (verdict,))
+                            except Exception as exc:
+                                # 策略异常绝不降级 allow：先签发一次性确认令牌按红级拦截；
+                                # 连令牌都签不出时才直接 deny。
+                                try:
+                                    verdict = policy.issue_confirm_token(
+                                        tool, arguments,
+                                        "策略检查异常，按高危拦截: %s" % exc)
+                                except Exception as exc2:
+                                    verdict = {"action": "deny", "risk": "red",
+                                               "reason": "策略异常且无法签发确认令牌，拒绝执行: %s" % exc2}
+                        # 空 action 同样不得降级 allow：容器节点持有宿主 root，
+                        # 策略结果缺失一律视为高危拦截（签令牌时已带 action，
+                        # 此处仅防御 check 将来实现回归返回空 dict 的情况）。
+                        action = verdict.get("action") or "deny"
+                        result = None
+                        if action == "deny":
+                            result = {"ok": False,
+                                      "error": verdict.get("reason") or "策略拒绝",
+                                      "error_code": "policy_denied"}
+                        elif action == "confirm_required":
+                            # red 且无有效 confirm_token：回传一次性令牌，跳过执行
+                            result = {"ok": False, "error_code": "confirm_required",
+                                      "error": verdict.get("reason") or "高危操作需二次确认",
+                                      "confirm_token": verdict.get("confirm_token"),
+                                      "preview": verdict.get("preview"),
+                                      "expires_at": verdict.get("expires_at")}
+                        elif action == "ack_required" and arguments.get("ack_risk") is not True:
+                            # yellow 且未确认风险：跳过执行（带 ack_risk=true 时 check 已返回 allow）
+                            result = {"ok": False, "error_code": "ack_required",
+                                      "error": verdict.get("reason") or "需确认风险"}
+
+                        context = None
+                        if result is None and tool in ("exec", "start_job"):
+                            context = execution_context()
+                            error = mode_error(arguments.get("mode", "current"), context)
+                            if error:
+                                result = {"ok": False, "error": error, "error_code": "mode_unavailable"}
+                        if result is None:
+                            if tool == "transfer":
+                                result = await asyncio.to_thread(transfer, files, arguments)
+                            elif tool in ("file_read", "file_write", "file_list"):
+                                # 文件工具：走独立实现（路径白名单 + base64）
+                                try:
+                                    if tool == "file_read":
+                                        result = files.read(arguments.get("path", ""))
+                                    elif tool == "file_write":
+                                        result = files.write(
+                                            arguments.get("path", ""),
+                                            arguments.get("content_b64", ""),
+                                            bool(arguments.get("overwrite", False)),
+                                        )
+                                    else:
+                                        result = files.list_dir(arguments.get("path", ""))
+                                except Exception as exc:
+                                    result = {"ok": False, "error": "文件工具异常: %s" % exc}
+                            else:
+                                # 转成现有 exec_server 认识的工具调用，复用 dispatch
+                                rpc = {
+                                    "jsonrpc": "2.0", "id": task_id, "method": "tools/call",
+                                    "params": {"name": tool, "arguments": arguments},
+                                }
+                                # 关键：执行内核是同步的（subprocess.wait 等直系进程），
+                                # 绝不能在 async 主循环里直接调用——否则任何慢命令/卡顿都会
+                                # 冻结 event loop，心跳与 websocket keepalive pong 发不出，
+                                # 服务端 20s 收不到 pong 即判 1011 离线（已实测复现）。
+                                # 丢进线程池：exec 阻塞只占工作线程，心跳/收发帧照常运行。
+                                loop = asyncio.get_running_loop()
+                                resp = await loop.run_in_executor(None, server.dispatch, rpc) or {}
+                                if "error" in resp:
+                                    result = {"ok": False, "error": resp["error"]}
+                                else:
+                                    content = (resp.get("result") or {}).get("content") or []
+                                    if content and content[0].get("type") == "text":
+                                        try:
+                                            result = json.loads(content[0]["text"])
+                                        except json.JSONDecodeError:
+                                            result = {"ok": True, "output": content[0]["text"]}
+                                    else:
+                                        result = {"ok": False, "error": "工具返回格式异常"}
+
+                        if context is not None:
+                            result["execution"] = context
+                        # ---- 本地审计 + 风险字段合并（失败均不影响主流程）----
+                        try:
+                            if isinstance(result, dict):
+                                result["risk"] = verdict.get("risk")
+                        except Exception:
+                            pass
+                        try:
+                            if policy is not None:
+                                policy.audit(task_id, tool, arguments, verdict, result)
+                        except Exception:
+                            pass
+
+                        await ws.send(json.dumps({
+                            "type": "result", "task_id": task_id, **result,
+                        }, ensure_ascii=False))
+                        if tool != "transfer" or arguments.get("op") in ("stat", "commit") or not result.get("ok"):
+                            print("[device] 任务 %s 完成：ok=%s" % (task_id, result.get("ok")), flush=True)
+
+                    def command_done(work):
+                        active.discard(work)
+                        if not work.cancelled() and work.exception() is not None:
+                            print("[device] command interrupted:", type(work.exception()).__name__, flush=True)
+
                     hb = asyncio.create_task(heartbeat())
                     try:
                         async for raw in ws:
@@ -156,116 +297,24 @@ async def run(state: DeviceState, once: bool = False) -> None:
                                 msg = json.loads(raw)
                             except json.JSONDecodeError:
                                 continue
-                            if msg.get("type") != "command":
+                            if not isinstance(msg, dict) or msg.get("type") != "command":
                                 continue
-                            task_id = msg.get("task_id")
-                            tool = msg.get("tool")
-                            arguments = msg.get("arguments") or {}
-                            if not isinstance(arguments, dict):
-                                # 畸形帧归一化为 {}：避免 .get 抛异常打断主循环；
-                                # 同时让策略按空参判红（exec 无 command），不降级 allow 绕过。
-                                arguments = {}
-
-                            # ---- 设备端本地策略钩子（服务端无感；容器端异常 fail-closed）----
-                            # 容器节点持有宿主 root，策略不可用时宁可拒绝/要求确认也不能放行：
-                            # 任何异常/空返回都不得降级为 allow。三端 policy=None 不进此分支。
-                            if policy is None:
-                                verdict = {"action": "allow", "risk": "green"}
+                            # Long foreground commands must not block cancellations or file transfers.
+                            if msg.get("tool") == "exec":
+                                if len(active) >= 8:
+                                    await ws.send(json.dumps({"type": "result", "task_id": msg.get("task_id"),
+                                                              "ok": False, "error": "device busy"}))
+                                    continue
+                                work = asyncio.create_task(handle_command(msg))
+                                active.add(work)
+                                work.add_done_callback(command_done)
                             else:
-                                try:
-                                    verdict = policy.check(tool, arguments)
-                                    if not isinstance(verdict, dict):
-                                        raise ValueError("策略返回格式异常: %r" % (verdict,))
-                                except Exception as exc:
-                                    # 策略异常绝不降级 allow：先签发一次性确认令牌按红级拦截；
-                                    # 连令牌都签不出时才直接 deny。
-                                    try:
-                                        verdict = policy.issue_confirm_token(
-                                            tool, arguments,
-                                            "策略检查异常，按高危拦截: %s" % exc)
-                                    except Exception as exc2:
-                                        verdict = {"action": "deny", "risk": "red",
-                                                   "reason": "策略异常且无法签发确认令牌，拒绝执行: %s" % exc2}
-                            # 空 action 同样不得降级 allow：容器节点持有宿主 root，
-                            # 策略结果缺失一律视为高危拦截（签令牌时已带 action，
-                            # 此处仅防御 check 将来实现回归返回空 dict 的情况）。
-                            action = verdict.get("action") or "deny"
-                            result = None
-                            if action == "deny":
-                                result = {"ok": False,
-                                          "error": verdict.get("reason") or "策略拒绝",
-                                          "error_code": "policy_denied"}
-                            elif action == "confirm_required":
-                                # red 且无有效 confirm_token：回传一次性令牌，跳过执行
-                                result = {"ok": False, "error_code": "confirm_required",
-                                          "error": verdict.get("reason") or "高危操作需二次确认",
-                                          "confirm_token": verdict.get("confirm_token"),
-                                          "preview": verdict.get("preview"),
-                                          "expires_at": verdict.get("expires_at")}
-                            elif action == "ack_required" and arguments.get("ack_risk") is not True:
-                                # yellow 且未确认风险：跳过执行（带 ack_risk=true 时 check 已返回 allow）
-                                result = {"ok": False, "error_code": "ack_required",
-                                          "error": verdict.get("reason") or "需确认风险"}
-
-                            if result is None:
-                                if tool in ("file_read", "file_write", "file_list"):
-                                    # 文件工具：走独立实现（路径白名单 + base64）
-                                    try:
-                                        if tool == "file_read":
-                                            result = files.read(arguments.get("path", ""))
-                                        elif tool == "file_write":
-                                            result = files.write(
-                                                arguments.get("path", ""),
-                                                arguments.get("content_b64", ""),
-                                                bool(arguments.get("overwrite", False)),
-                                            )
-                                        else:
-                                            result = files.list_dir(arguments.get("path", ""))
-                                    except Exception as exc:
-                                        result = {"ok": False, "error": "文件工具异常: %s" % exc}
-                                else:
-                                    # 转成现有 exec_server 认识的工具调用，复用 dispatch
-                                    rpc = {
-                                        "jsonrpc": "2.0", "id": task_id, "method": "tools/call",
-                                        "params": {"name": tool, "arguments": arguments},
-                                    }
-                                    # 关键：执行内核是同步的（subprocess.wait 等直系进程），
-                                    # 绝不能在 async 主循环里直接调用——否则任何慢命令/卡顿都会
-                                    # 冻结 event loop，心跳与 websocket keepalive pong 发不出，
-                                    # 服务端 20s 收不到 pong 即判 1011 离线（已实测复现）。
-                                    # 丢进线程池：exec 阻塞只占工作线程，心跳/收发帧照常运行。
-                                    loop = asyncio.get_running_loop()
-                                    resp = await loop.run_in_executor(None, server.dispatch, rpc) or {}
-                                    if "error" in resp:
-                                        result = {"ok": False, "error": resp["error"]}
-                                    else:
-                                        content = (resp.get("result") or {}).get("content") or []
-                                        if content and content[0].get("type") == "text":
-                                            try:
-                                                result = json.loads(content[0]["text"])
-                                            except json.JSONDecodeError:
-                                                result = {"ok": True, "output": content[0]["text"]}
-                                        else:
-                                            result = {"ok": False, "error": "工具返回格式异常"}
-
-                            # ---- 本地审计 + 风险字段合并（失败均不影响主流程）----
-                            try:
-                                if isinstance(result, dict):
-                                    result["risk"] = verdict.get("risk")
-                            except Exception:
-                                pass
-                            try:
-                                if policy is not None:
-                                    policy.audit(task_id, tool, arguments, verdict, result)
-                            except Exception:
-                                pass
-
-                            await ws.send(json.dumps({
-                                "type": "result", "task_id": task_id, **result,
-                            }, ensure_ascii=False))
-                            print("[device] 任务 %s 完成：ok=%s" % (task_id, result.get("ok")), flush=True)
+                                await handle_command(msg)
                     finally:
                         hb.cancel()
+                        for work in active:
+                            work.cancel()
+                        await asyncio.gather(hb, *active, return_exceptions=True)
         except (OSError, websockets.exceptions.WebSocketException) as exc:
             state.status = "offline"
             state.error = "%s: %s" % (type(exc).__name__, exc)

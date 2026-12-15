@@ -12,7 +12,7 @@ and deployment scripts.
 | Directory | Contents |
 |---|---|
 | `prototype/ws_remote/` | Server (Hub + HTTP API + web admin console) and device client source |
-| `skill/device-remote/` | Agent skill: CLI script `remote.py` (14 subcommands) plus SKILL.md / README.md |
+| `skill/device-remote/` | Agent skill: CLI script `remote.py` plus SKILL.md / README.md |
 | `deploy/` | Server deployment guide and a systemd unit example |
 | `packaging/` | Build scripts and configuration (release binaries are not committed; they are served by the admin download center) |
 
@@ -30,6 +30,8 @@ cp skill/device-remote/scripts/config.local.json.example skill/device-remote/scr
 python3 skill/device-remote/scripts/remote.py list
 ```
 See `skill/device-remote/SKILL.md` for details.
+
+For resumable transfers, background jobs, Windows sessions and batch approvals, see [CLI guide](skill/device-remote/README.md).
 
 ### 3. Device clients
 In the admin console, open "Downloads" and grab the binary for your operating system,

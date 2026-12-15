@@ -153,10 +153,10 @@ python3 scripts/remote.py --json list
 - 🟢 **绿**（读文件、查状态、列目录）：可直接执行。
 - 🟡 **黄**（覆盖/移动、写非登记目录）：执行前先告知用户并获得同意。
 - 🔴 **红**（删除、关机、系统目录、不可逆批量）：**必须二次确认**——
-  文案含操作对象+数量，只接受「确认」/「取消」精确回复，2 分钟超时按取消处理。
+  文案含操作对象+数量，只接受「确认」/「取消」精确回复，10 分钟超时按取消处理。
 
 精确路径/文件名/命令串建议用户打字提供而非语音；日志与回执不打印 token 与私钥明文；
-本 skill 不存储私钥、不绕过多机确认。完整规则见 `SKILL.md`。
+本 skill 不存储私钥、只执行明确批准的设备清单。完整规则见 `SKILL.md`。
 
 ## 回执格式
 
@@ -179,3 +179,63 @@ python3 scripts/remote.py --json list
 设备上线后用 `python3 scripts/remote.py list` 找到它的 device_id，即可用本 skill 遥控。
 注意：设备端填的是**私钥**，本 skill 填的是**控制 token**，二者不同、不要混用。
 服务端地址必须是 `/ws` 结尾，写成其它路径会 404 离线。Windows 上若自编译，必须遵守上文「运行环境与 TLS / OpenSSL」要求；官方 exe 已内置正确 OpenSSL，无需处理。更多细节见 `SKILL.md` 的「设备端程序使用说明」。
+
+## 文件传输、后台任务和批量计划
+
+以下命令在 `skill/device-remote/scripts` 下运行。密钥只通过现有受保护配置提供。升级顺序为 Hub、设备端、控制端。部署时带上整个 `prototype/ws_remote` 目录，包括新增的 `plans.py`、`execution_context.py` 和 `transfer.py`。保留原有数据库、设备配置和密钥。
+
+### 传输
+
+```bash
+python3 remote.py upload dev-xxxx '/work/archive.zip' ./archive.zip
+python3 remote.py download dev-xxxx '/work/archive.zip' ./copy.zip
+```
+
+两条命令的参数顺序均为设备、设备路径、本地路径。默认显示进度，`--quiet` 只显示最终回执。中断后重新执行相同命令即可续传。回执含 `size`、`sha256`、`resumed_bytes` 和总耗时。上传核对已传前缀，下载核对源文件版本，双方均在最终发布前核对整文件 SHA-256。临时文件位于目标同目录，未完成时保留以便续传。默认不替换已有文件，目标已有相同内容时上传可直接返回成功。明确同意覆盖后才可用 `--overwrite`。仅在确认放弃原有进度时使用 `--restart`。容器启用写入风控时，先确认影响再加 `--ack-risk`。
+
+`POST /api/transfer` 仅转发分块，不把正文存入任务表。单块 512 KiB，单文件上限 128 GiB。反向代理应允许该路由 768 KiB 请求体，等待上游至少 90 秒。普通任务请求体上限仍为 256 KiB。目标文件系统需支持同目录原子替换，默认禁止覆盖的发布方式还需要硬链接。旧设备需先升级，不自动改用远程 shell 传文件。
+
+### 执行与跟踪
+
+```bash
+python3 remote.py exec --timeout 120 --wait dev-xxxx -- sleep 20
+python3 remote.py start --timeout 1800 dev-xxxx -- sleep 30
+python3 remote.py job dev-xxxx job-xxxx --follow
+python3 remote.py cancel dev-xxxx job-xxxx
+```
+
+`exec` 默认沿用设备时限。指定 `--timeout` 可设置至 86400 秒。Hub 仅同步等待 15 秒，`--wait` 会沿用原 task_id 查询，避免重复执行。独立的 `start` 默认时限为一小时，返回 job_id。即使控制端断开，设备也会执行计时。相同配置下网络重连后仍可查询原任务。设备进程重启会丢失内存中的 job_id。
+
+`job --follow` 按字节偏移持续读取 stdout 和 stderr，按 Ctrl+C 只停止跟踪。使用 `--json` 时每次返回一行 JSON，含分通道游标和 Base64 增量。命令本身需要刷新输出。取消执行要使用 `cancel`。非零退出、超时和取消会分别显示。
+
+### Windows 权限与交互桌面
+
+```bash
+python3 remote.py context dev-xxxx
+python3 remote.py exec --mode normal dev-xxxx -- whoami
+python3 remote.py exec --mode admin dev-xxxx -- whoami
+python3 remote.py exec --mode desktop dev-xxxx -- hostname
+```
+
+`current` 保持原有行为。其余模式是执行前置条件。设备端每次执行前重新检查当前进程权限和会话。管理员实例仅满足 admin，普通实例满足 normal，已登录用户的非提权交互实例另可满足 desktop。Session 0 无法显示窗口。管理台设备列表也会显示会话信息。
+
+切换前退出当前设备端。在受控 Windows 本机的已登录桌面，将 `packaging/windows-launch.ps1` 与设备程序、`device.json` 放在同一私有目录，用 PowerShell 运行 `.\windows-launch.ps1 -Mode desktop`。需要维护时运行 `.\windows-launch.ps1 -Mode admin` 并在本机确认和批准 UAC。管理员实例关闭配置网页，获准命令在维护期间均有管理员权限。完成后退出该实例，用普通账户重新启动。启动器不修改登录设置或自启项。
+
+### 多设备计划
+
+把下列示例中的设备 ID、主机名和命令替换为实际目标，存为本地 `plan.json`。不要在命令参数或影响描述中放口令或令牌。
+
+```json
+{
+  "items": [
+    {"device_id":"dev-aaaa","hostname":"office","command":["hostname"],"effect":"读取公司电脑的主机名","timeout":20,"retries":1},
+    {"device_id":"dev-bbbb","hostname":"home","command":["hostname"],"effect":"读取家里电脑的主机名","mode":"current"}
+  ]
+}
+```
+
+1. 运行 `python3 remote.py plan plan.json` 获取预览、计划 ID 和摘要。此阶段不执行命令。按设备展示主机名、命令、模式、影响和数量。
+2. 收到对完整清单的明确确认后，运行 `python3 remote.py decide PLAN_ID DIGEST 确认 --wait`。取消时将「确认」换成「取消」。缺少确认、摘要不符、跨账号访问、过期或重复提交都不会执行。
+3. 使用 `python3 remote.py report PLAN_ID --wait` 续查。汇总包含每台设备的状态、尝试次数及 task_id，详细输出通过 `task TASK_ID` 获取。部分失败时 CLI 返回非零。
+
+每份计划最多 32 台设备，每台 1 条命令，并发上限为 4。预览有效期 10 分钟。批准后也会在下发前复核账号、设备归属和主机名。重试默认为 0，最多 2 次，仅限设备离线且尚未创建任务。已下发但结果未知时先按 task_id 核查。计划和汇总在单进程内存中保存，完成后可查询一小时。Hub 重启后旧审批失效，已下发任务保留在任务表。计划授权不替代设备本地策略或系统权限。

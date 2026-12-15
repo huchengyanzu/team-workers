@@ -38,14 +38,17 @@ import os
 import secrets
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
+from websockets.exceptions import ConnectionClosed
 from websockets.asyncio.server import serve as ws_serve
 
+from plans import Plans
 from security import (
     AuditLogger, CaptchaStore, LoginGuard, PasswordHasher, SessionStore, ResetCodeGuard,
 )
@@ -63,6 +66,7 @@ UI_DIR = THIS_DIR / "ui"
 HTTP_REASON = {
     200: "OK", 302: "Found", 400: "Bad Request", 401: "Unauthorized",
     403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+    413: "Payload Too Large", 503: "Service Unavailable",
     409: "Conflict", 429: "Too Many Requests", 500: "Internal Server Error",
 }
 
@@ -148,7 +152,7 @@ def ensure_admin(db_path: str, user: str, password: str | None) -> str | None:
     """首次初始化管理员。返回生成随机口令（仅当未提供时），否则 None。"""
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     generated = None
-    with sqlite3.connect(db_path) as c:
+    with closing(sqlite3.connect(db_path)) as c, c:
         c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         row = c.execute("SELECT value FROM settings WHERE key='admin_user'").fetchone()
         if row:
@@ -165,7 +169,7 @@ def ensure_admin(db_path: str, user: str, password: str | None) -> str | None:
 
 
 def get_admin(db_path: str) -> tuple[str, str, str]:
-    with sqlite3.connect(db_path) as c:
+    with closing(sqlite3.connect(db_path)) as c, c:
         rows = dict(c.execute(
             "SELECT key,value FROM settings WHERE key IN ('admin_user','admin_salt','admin_hash')"
         ).fetchall())
@@ -190,7 +194,7 @@ def check_password_strength(password: str) -> str:
 
 def reset_admin_password(db_path: str, new_password: str) -> None:
     salt, digest = PasswordHasher.make(new_password)
-    with sqlite3.connect(db_path) as c:
+    with closing(sqlite3.connect(db_path)) as c, c:
         c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         c.execute("UPDATE settings SET value=? WHERE key='admin_salt'", (salt,))
         c.execute("UPDATE settings SET value=? WHERE key='admin_hash'", (digest,))
@@ -207,6 +211,7 @@ class DeviceConn:
     info: dict | None = None
     last_seen: float = 0.0
     owner_id: int = 0
+    inflight: set[str] = field(default_factory=set)
 
 
 class Hub:
@@ -214,6 +219,7 @@ class Hub:
         self.db_path = db_path
         self.control_token = control_token
         self.conns: dict[str, DeviceConn] = {}
+        self.transfers = {}
         self.pending: dict[str, asyncio.Future] = {}
         self.audit = AuditLogger(db_path)
         self._init_db()
@@ -223,7 +229,7 @@ class Hub:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         # 确保 users 表与 devices/tasks.owner_id 列存在（多用户模型）
         US.init_schema(self.db_path)
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             c.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS devices (
@@ -255,11 +261,11 @@ class Hub:
             )
 
     def _q(self, sql: str, args=()):
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             return c.execute(sql, args).fetchall()
 
     def _x(self, sql: str, args=()):
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             c.execute(sql, args)
 
     # ---------- 设备（按 owner 隔离） ----------
@@ -270,7 +276,7 @@ class Hub:
         device_id = new_id("dev")
         key = secrets.token_urlsafe(32)
         # 查+写置于同一写事务：BEGIN IMMEDIATE 先取写锁，串行化并发同名请求
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             c.execute("BEGIN IMMEDIATE")
             dup = c.execute(
                 "SELECT 1 FROM devices WHERE owner_id=? AND display_name=? LIMIT 1",
@@ -374,7 +380,7 @@ class Hub:
     def rename_device(self, device_id: str, new_name: str, owner_id: int) -> tuple[bool, str, str]:
         """返回 (ok, old_name, reason)；reason: '' 成功 / 'not_found' / 'duplicate'。"""
         name = new_name.strip()[:128]
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             c.execute("BEGIN IMMEDIATE")  # 查+写同一写事务，串行化并发同名改名
             row = c.execute(
                 "SELECT display_name FROM devices WHERE device_id=? AND owner_id=?",
@@ -418,7 +424,7 @@ class Hub:
         result_json = json.dumps(result, ensure_ascii=False) if result is not None else ""
         self._x(
             "UPDATE tasks SET state=?, result_json=?, error=?, finished_at=? WHERE task_id=?",
-            (state, result_json, error, now_iso(), task_id),
+            (state, result_json, error, "" if state == "dispatched" else now_iso(), task_id),
         )
         return True
 
@@ -457,7 +463,7 @@ class Hub:
                 return
             device_id = device["device_id"]
             platform = auth.get("platform", device["platform"] or "")
-            info = auth.get("info") or {}
+            info = auth.get("info") if isinstance(auth.get("info"), dict) else {}
             previous = self.conns.get(device_id)
             conn = DeviceConn(
                 device_id=device_id, ws=ws, platform=platform,
@@ -478,29 +484,49 @@ class Hub:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 if msg.get("type") == "heartbeat":
-                    conn.info = msg.get("info") or conn.info
+                    if isinstance(msg.get("info"), dict) and msg["info"]:
+                        conn.info = msg["info"]
                     conn.last_seen = time.time()
-                    self.update_device_state(device_id, "online", msg.get("info") or {})
+                    self.update_device_state(device_id, "online", conn.info)
                 elif msg.get("type") == "result":
                     task_id = msg.get("task_id")
-                    if not task_id:
+                    if not isinstance(task_id, str) or not task_id:
                         continue
                     result = {k: v for k, v in msg.items() if k not in ("type", "task_id")}
+                    if task_id.startswith("block-"):
+                        slot = self.transfers.get(task_id)
+                        if slot and slot[0] is conn and not slot[1].done():
+                            slot[1].set_result(result)
+                        continue
                     ok = result.get("ok", True)
                     state = "done" if ok else "failed"
                     # 越权保护：设备只能回传自己任务的结果，不得篡改他人任务
-                    if not self.set_task_state(task_id, state, result=result, device_id=device_id):
+                    if task_id not in conn.inflight or not self.set_task_state(
+                            task_id, state, result=result, device_id=device_id):
                         self.audit.log("task_result_rejected", actor=device_id, ip="-",
                                       target=str(task_id), result="fail", actor_id=0,
                                       target_owner_id=conn.owner_id, detail="task does not belong to this device")
                         continue
+                    conn.inflight.discard(task_id)
                     fut = self.pending.get(task_id)
                     if fut and not fut.done():
                         fut.set_result(result)
         except Exception:
             pass
         finally:
+            if conn is not None:
+                for tid in list(conn.inflight):
+                    self.set_task_state(tid, "failed", error="connection lost; execution unknown",
+                                        device_id=conn.device_id)
+                    waiter = self.pending.get(tid)
+                    if waiter and not waiter.done():
+                        waiter.set_exception(ConnectionError("device disconnected"))
+            for source, future in list(self.transfers.values()):
+                if source is conn and not future.done():
+                    future.set_exception(ConnectionError("device disconnected"))
             if conn is not None and self.conns.get(device_id) is conn:
                 del self.conns[device_id]
                 self.update_device_state(device_id, "offline", None)
@@ -508,6 +534,30 @@ class Hub:
                                actor_id=0, target_owner_id=conn.owner_id)
 
     # ---------- 指令下发 ----------
+    async def transfer(self, device_id: str, arguments: dict, owner_id: int):
+        """Relay a bounded block without storing file bytes in tasks or audit logs."""
+        if not US.owns_device(self.db_path, owner_id, device_id):
+            return 404, {"error": "device not found"}
+        conn = self.conns.get(device_id)
+        if not conn or time.time() - conn.last_seen > HEARTBEAT_TIMEOUT:
+            return 409, {"error": "device offline"}
+        if (conn.info or {}).get("transfer_version") != 1:
+            return 400, {"error": "upgrade the device to use resumable transfers"}
+        if sum(item[0] is conn for item in self.transfers.values()) >= 4:
+            return 429, {"error": "too many transfers"}
+        request_id = new_id("block")
+        fut = asyncio.get_running_loop().create_future()
+        self.transfers[request_id] = (conn, fut)
+        try:
+            await conn.ws.send(json.dumps({"type": "command", "task_id": request_id,
+                                           "tool": "transfer", "arguments": arguments}, ensure_ascii=False))
+            result = await asyncio.wait_for(fut, timeout=75)
+            return 200, result
+        except (OSError, asyncio.TimeoutError, ConnectionClosed):
+            return 503, {"error": "transfer interrupted, retry to resume"}
+        finally:
+            self.transfers.pop(request_id, None)
+
     async def dispatch_task(self, device_id: str, tool: str, arguments: dict,
                             owner_id: int) -> tuple[int, dict]:
         # 越权保护：设备不归调用者 → 当作不存在（不泄露设备是否属于他人）
@@ -516,20 +566,30 @@ class Hub:
         conn = self.conns.get(device_id)
         if not conn or time.time() - conn.last_seen > HEARTBEAT_TIMEOUT:
             return 409, {"error": "设备离线：%s" % device_id}
+        mode = arguments.get("mode", "current")
+        context = (conn.info or {}).get("execution")
+        if mode != "current" and (not isinstance(context, dict) or mode not in ("admin", "desktop", "normal")
+                                  or mode not in context.get("modes", [])):
+            return 400, {"error": "device execution mode unavailable"}
         task_id = self.create_task(device_id, tool, arguments, owner_id)
         fut = asyncio.get_running_loop().create_future()
         self.pending[task_id] = fut
-        await conn.ws.send(json.dumps({
-            "type": "command", "task_id": task_id, "tool": tool, "arguments": arguments,
-        }, ensure_ascii=False))
+        conn.inflight.add(task_id)
         self.set_task_state(task_id, "dispatched")
         try:
+            await conn.ws.send(json.dumps({
+                "type": "command", "task_id": task_id, "tool": tool, "arguments": arguments,
+            }, ensure_ascii=False))
             result = await asyncio.wait_for(fut, timeout=TASK_TIMEOUT)
             return 200, {"task_id": task_id, "state": "done", "result": result}
         except asyncio.TimeoutError:
-            self.set_task_state(task_id, "timeout")
+            # Only the HTTP wait expired. Execution may still be running.
             return 200, {"task_id": task_id, "state": "timeout",
                          "hint": "用 GET /api/tasks/%s 查询结果（长任务）" % task_id}
+        except (ConnectionClosed, OSError):
+            conn.inflight.discard(task_id)
+            self.set_task_state(task_id, "failed", error="connection lost; execution unknown")
+            return 503, {"task_id": task_id, "error": "connection lost; execution unknown"}
         finally:
             self.pending.pop(task_id, None)
 
@@ -544,6 +604,7 @@ class HttpApi:
     def __init__(self, hub: Hub, db_path: str, control_token: str,
                  secure_cookie: bool = False, trusted_proxies=DEFAULT_TRUSTED_PROXIES):
         self.hub = hub
+        self.plans = Plans(hub)
         self.db_path = db_path
         self.control_token = control_token
         self.secure_cookie = secure_cookie
@@ -602,7 +663,7 @@ class HttpApi:
     _DOWNLOADS = {
         "team-workers-device-win.exe", "team-workers-device-mac", "team-workers-device-linux",
         "team-workers-device-linux-desktop.zip",
-        "team-workers-device.app.zip", "device-remote.zip", "windows-setup.ps1",
+        "team-workers-device.app.zip", "device-remote.zip", "windows-setup.ps1", "windows-launch.ps1",
     }
 
     def _download(self, name: str) -> Response:
@@ -645,10 +706,11 @@ class HttpApi:
                     k, v = h.decode("utf-8", "replace").split(":", 1)
                     headers[k.strip().lower()] = v.strip()
             length = int(headers.get("content-length", "0") or 0)
-            if length < 0 or length > MAX_BODY:
+            limit = 768 * 1024 if target == "/api/transfer" and method == "POST" else MAX_BODY
+            if length < 0 or length > limit:
                 resp = json_resp(413, {"error": "body too large"})
             else:
-                body_bytes = await reader.readexactly(length) if length else b""
+                body_bytes = await asyncio.wait_for(reader.readexactly(length), 60) if length else b""
                 try:
                     body = json.loads(body_bytes) if body_bytes else {}
                 except json.JSONDecodeError:
@@ -876,6 +938,29 @@ class HttpApi:
                   result="ok" if ok else "fail")
             return (json_resp(200, {"ok": True}) if ok
                     else json_resp(404, {"error": "device not found"}))
+        if path == "/api/plans" and method == "POST":
+            status, result = self.plans.preview(owner_id, body)
+            audit("plan_preview", target=result.get("plan_id", "-"), target_owner_id=owner_id,
+                  result="ok" if status == 200 else "fail", detail=result.get("digest", ""))
+            return json_resp(status, result)
+        if path.startswith("/api/plans/") and method in ("GET", "POST"):
+            plan_id = path[len("/api/plans/"):]
+            status, result = self.plans.access(owner_id, plan_id, body if method == "POST" else None)
+            if method == "POST":
+                audit("plan_decision", target=plan_id[:64], target_owner_id=owner_id,
+                      result="ok" if status == 200 else "fail", detail=result.get("state", "rejected"))
+            return json_resp(status, result)
+        if method == "POST" and path == "/api/transfer":
+            device_id = str(body.get("device_id", ""))[:128]
+            arguments = body.get("arguments")
+            if not isinstance(arguments, dict) or arguments.get("op") not in (
+                    "stat", "read", "begin", "append", "commit"):
+                return json_resp(400, {"error": "invalid transfer operation"})
+            status, result = await self.hub.transfer(device_id, arguments, owner_id)
+            if arguments["op"] in ("stat", "begin", "commit") or not result.get("ok"):
+                audit("file_transfer", target=device_id, target_owner_id=owner_id,
+                      detail="op=" + arguments["op"], result="ok" if result.get("ok") else "fail")
+            return json_resp(status, result)
         if method == "POST" and path == "/api/tasks":
             device_id = str(body.get("device_id", ""))[:128]
             device_owner = self.hub.device_owner_id(device_id)
@@ -885,6 +970,9 @@ class HttpApi:
                 audit("task_rejected", target=device_id, target_owner_id=device_owner,
                       detail="tool=%s" % tool, result="reject")
                 return json_resp(400, {"error": "tool not in whitelist"})
+            timeout = arguments.get("timeout")
+            if timeout is not None and (type(timeout) not in (float, int) or not 0 < timeout <= 86400):
+                return json_resp(400, {"error": "timeout must be in (0, 86400] seconds"})
             status, result = await self.hub.dispatch_task(device_id, tool, arguments, owner_id)
             audit("task_dispatch", target=device_id, target_owner_id=device_owner,
                   detail="tool=%s" % tool,
@@ -1214,7 +1302,7 @@ def main() -> None:
         # 同步更新 users 表里的管理员口令（多用户模型），并兼容旧 settings
         init_ok = False
         US.init_schema(args.db)
-        with sqlite3.connect(args.db) as c:
+        with closing(sqlite3.connect(args.db)) as c, c:
             rows = c.execute("SELECT id FROM users WHERE role='admin'").fetchall()
         for (uid,) in rows:
             US.set_password(args.db, uid, args.reset_admin_pass)

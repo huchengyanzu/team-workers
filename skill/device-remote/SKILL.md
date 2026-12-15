@@ -51,10 +51,16 @@ python3 scripts/remote.py register-confirm user@example.com <6位验证码> 'Str
 |---|---|---|
 | `list` | `list` | 设备 ID/名称/平台/状态/心跳；在线只看 status |
 | `exec` | `exec [--expect-hostname HOST] <设备ID或名称> -- <命令> [参数...]` | `--` 后为设备命令；统一回执含 stdout/退出码/双耗时；超时返回 task_id；失败非零退出 |
+| `context` | `context dev-xxxx` | 查看账号、权限、会话和当前支持的模式 |
+| `upload` / `download` | `upload dev-xxxx 远端文件 本地文件` | 大文件首选，下载参数顺序相同。支持进度、校验、断点续传 |
+| `start` | `start --timeout 1800 dev-xxxx -- 命令 参数` | 后台任务，返回 job_id |
+| `job` / `cancel` | `job dev-xxxx job-xxxx --follow` | 读取增量输出。用 cancel 取消任务 |
+| `plan` | `plan plan.json` | 只生成多机清单和摘要，预览有效期 10 分钟 |
+| `decide` / `report` | `decide PLAN_ID DIGEST 确认 --wait` | 用户明确确认后方可执行。取消用「取消」，汇总用 `report PLAN_ID` |
 | `pull` | `pull [--expect-hostname HOST] <设备ID或名称> <远程路径> [--name 文件名] [--overwrite]` | 来源预检 + 字节校验后原子保存到 `~/Downloads`；默认防覆盖 |
 | `task` | `task task-xxxx` | 查长任务：queued/dispatched/done/failed/timeout |
 | `file-read` | `file-read dev-xxxx <路径> [-o 本地文件]` | 旧式 base64 直读；安全下载请用 `pull`；单文件上限 8MB |
-| `file-write` | `file-write dev-xxxx <路径> --from 本地文件` | 覆盖写 |
+| `file-write` | `file-write dev-xxxx <路径> --from 本地文件` | 默认拒绝覆盖，必要时显式指定 `--overwrite` |
 | `file-list` | `file-list dev-xxxx <路径>` | 列目录 |
 | `create` | `create "显示名" macos\|win\|linux` | 返回一次性私钥，不落盘 |
 | `enable` / `disable` | `enable dev-xxxx` / `disable dev-xxxx` | 禁用会断开长连接 |
@@ -63,6 +69,8 @@ python3 scripts/remote.py register-confirm user@example.com <6位验证码> 'Str
 | `register` / `register-confirm` | 见上 | 邮箱注册 |
 
 `exec` 走设备命令白名单；`file-*` 是设备端原生文件原语，不受 exec 白名单限制，支持二进制与分块传输。
+
+长命令可用 `exec --timeout 120 --wait dev-xxxx -- 命令`。HTTP 等待到期后只按原 task_id 续查，不自动重发。Windows 可加 `--mode normal|admin|desktop` 限定实际执行环境，不满足时会拒绝。大文件传输中断后重复同一条传输命令。覆盖目标或放弃续传进度须先确认。详见同目录 README.md。
 
 ## A/B：可信 exec 回执与安全 pull
 
@@ -99,10 +107,10 @@ python3 scripts/remote.py pull dev-xxxx 'C:\Users\user\Desktop\demo.txt' --overw
 
 1. 不下发，先展示文案，必须含**对象 + 数量**，例：「即将在 dev-xxxx 删除 3 个文件：/data/a.log、/data/b.log、/data/c.tmp。不可逆，请回复「确认」或「取消」。」
 2. 只认字面「确认」/「取消」（"好""OK""嗯"一律不算）。
-3. 发出后开始计时，**2 分钟内**未确认按取消，不下发，回执「已超时取消」。
+3. 发出后开始计时，**10 分钟内**未确认按取消，不下发，回执「已超时取消」。
 4. 取消或超时不下发；确认后立即执行并三段式回执。
 
-其它：路径/ID/命令串建议用户粘贴文本而非语音转录；一台设备的红级授权不延伸到另一台；回执中不夹带未授权操作。
+多台设备可通过 `plan` 一次预览、一并确认。按设备逐项列明 ID、主机名、操作、对象数量及影响，明确询问是否批准整份清单。只允许在收到对整份计划的字面「确认」后，向 `decide` 提交原计划 ID 和原摘要。部分同意时重新生成缩小后的清单并确认。范围变化、超时或取消时不下发。对某台设备的单独授权不能延伸到其它设备。没有计划接口的旧服务端仍逐台确认。只自动重试明确未下发的离线项。
 
 ## 回执格式（三段式，每次操作后）
 

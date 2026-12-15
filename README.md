@@ -10,7 +10,7 @@
 | 目录 | 内容 |
 |---|---|
 | `prototype/ws_remote/` | 服务端（Hub + HTTP API + Web 管理台）与设备端源码 |
-| `skill/device-remote/` | Agent 技能：CLI 脚本 `remote.py`（14 个子命令）+ SKILL.md / README.md |
+| `skill/device-remote/` | Agent 技能：CLI 脚本 `remote.py`+ SKILL.md / README.md |
 | `deploy/` | 服务端部署说明与 systemd 示例 |
 | `packaging/` | 打包脚本与构建配置（发行二进制不入库，由管理台「下载中心」分发） |
 
@@ -27,6 +27,8 @@ cp skill/device-remote/scripts/config.local.json.example skill/device-remote/scr
 python3 skill/device-remote/scripts/remote.py list
 ```
 详细说明见 `skill/device-remote/SKILL.md`。
+
+大文件断点续传、后台任务、Windows 会话和批量计划的用法见 [CLI guide](skill/device-remote/README.md)。
 
 ### 3. 设备端
 在管理台「下载中心」按系统下载设备程序，填入服务端地址（`wss://<域名>/ws`）、设备 ID 与私钥即可上线。
