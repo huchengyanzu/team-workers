@@ -27,9 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import plistlib
 import tempfile
-from xml.parsers.expat import ExpatError
 import socket
 import struct
 import os
@@ -434,6 +432,10 @@ class DeviceWebApi:
 
     def _autostart_status(self) -> dict:
         if sys.platform == "darwin":
+            # Keep launchd's XML parser out of the Windows application startup path.
+            import plistlib
+            from xml.parsers.expat import ExpatError
+
             plist = self._mac_plist()
             enabled = plist.is_file()
             hint = "下次登录时生效，不会中断当前连接。"
@@ -459,6 +461,8 @@ class DeviceWebApi:
                 "hint": "当前平台请使用系统启动项管理登录自启。"}
 
     def _set_mac_login(self, enabled):
+        import plistlib
+
         # launchctl unload can terminate the very process answering this request.
         # Login agents are read at the next login. Never restart the live client.
         plist = self._mac_plist()

@@ -3,6 +3,7 @@ import asyncio
 import json
 from pathlib import Path
 import plistlib
+import runpy
 import sys
 import tempfile
 import unittest
@@ -67,6 +68,11 @@ class LocalStartup(unittest.IsolatedAsyncioTestCase):
             await self.api.handle(reader, writer)
         head, data = writer.write.call_args.args[0].split(b"\r\n\r\n", 1)
         return int(head.split()[1]), json.loads(data)
+
+    def test_device_import_without_mac_plist_dependencies(self):
+        # Frozen Windows distributions do not include the macOS plist parser's native DLL.
+        with patch.dict(sys.modules, {"plistlib": None, "xml.parsers.expat": None, "pyexpat": None}):
+            runpy.run_path(web.__file__)
 
     async def test_windows_independent_login_switches(self):
         self.windows()
