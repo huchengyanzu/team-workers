@@ -38,6 +38,9 @@ class TransferBenchmark(unittest.IsolatedAsyncioTestCase):
         used = time.process_time() - cpu
         self.assertEqual(result["state"], "completed", result)
         self.assertTrue(result["verified"])
+        if expected_transport := os.getenv("TW_BENCH_TRANSPORT"):
+            self.assertEqual(result["diagnostics"].get("transport"), expected_transport, result)
+            self.assertEqual(result["relay_bytes"], 0)
 
         def digest(path):
             with path.open("rb") as stream:

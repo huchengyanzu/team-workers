@@ -2,7 +2,7 @@
 
 2026-12-16，基于 team-workers 0.8.0。建议先用 **Rust + Quinn** 实现一个跨平台传输组件。它在 macOS 和 Windows 上都比 Go 方案更快，CPU 时间、峰值内存和可执行文件体积也更低。苹果 Network.framework 在 Mac 上最快。如果以后需要单独优化 Mac，可以再评估维护第二套实现的成本。
 
-本次只改测试程序，产品仍使用 WebRTC。[64 个逐轮样本](results/quic-comparison.json)均通过大小、接收端 SHA-256 和独立回读校验。
+本次选型基准测试针对 0.8.0。0.9.0 已分别接入 Apple Network.framework 和 Rust Quinn，保留 WebRTC 回退。[互通与端到端复测](INTEROP.md)单独列出。[64 个逐轮样本](results/quic-comparison.json)均通过大小、接收端 SHA-256 和独立回读校验。
 
 ## 135 MiB 文件
 

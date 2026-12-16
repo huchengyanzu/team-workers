@@ -46,26 +46,26 @@ class Pair:
     last: float = field(default_factory=time.monotonic)
 
     def expire(self, now):
-        for token, (expires, _, _) in list(self.idle.items()):
+        for token, (expires, _, _, _) in list(self.idle.items()):
             if now >= expires:
                 del self.idle[token]
         for k, quality in list(self.history.items()):
             if now - quality.updated >= HISTORY_SECONDS:
                 del self.history[k]
 
-    def acquire(self, source, now, *, fresh=False):
+    def acquire(self, source, now, *, fresh=False, transport="webrtc"):
         self.expire(now)
         self.last = now
         options = {route: q for (did, route), q in self.history.items() if did == source}
         best = max(options, key=lambda k: options[k].score(), default=None)
-        if best and options[best].retransmit >= 100_000 and len(options) == 1:
+        if transport == "webrtc" and best and options[best].retransmit >= 100_000 and len(options) == 1:
             # Don't pin a congested tunnel. Allow ICE to race other candidates.
             return None, None, 1
-        desired = 1 if best and options[best].retransmit > 30_000 else 2
+        desired = 1 if transport == "quic" or (best and options[best].retransmit > 30_000) else 2
         if fresh:
             return None, best, desired
-        for token, (_, route, streams) in reversed(self.idle.items()):
-            if (not best or best == route) and streams == desired:
+        for token, (_, route, streams, engine) in reversed(self.idle.items()):
+            if engine == transport and (not best or best == route) and streams == desired:
                 del self.idle[token]
                 return token, route, streams
         return None, best, desired
@@ -75,7 +75,7 @@ class Pair:
             return
         self.last = now
         self.history.setdefault((source, route), Quality()).observe(diag, now)
-        self.idle[token] = now + IDLE_SECONDS, route, diag.get("streams", 2)
+        self.idle[token] = now + IDLE_SECONDS, route, diag.get("streams", 2), diag.get("transport", "webrtc")
         while len(self.idle) > 2:
             self.idle.pop(next(iter(self.idle)))
 
@@ -83,7 +83,7 @@ class Pair:
         # Never penalize another pair for a failure. On the next cold
         # connection let ICE try its default order if no other path is known.
         self.history.pop((source, route), None)
-        for token, (_, cached, _) in list(self.idle.items()):
+        for token, (_, cached, _, _) in list(self.idle.items()):
             if cached == route:
                 del self.idle[token]
 

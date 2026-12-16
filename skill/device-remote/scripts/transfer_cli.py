@@ -79,6 +79,11 @@ def summary(job):
     if job.get("speed_bps"):
         parts.append(f"{job['speed_bps']:.0f} B/s")
     diag = job.get("diagnostics") or {}
+    if job.get("route", "").startswith("p2p"):
+        if diag.get("transport") == "quic":
+            parts.append("QUIC · ICE" if diag.get("quic_path") == "ice" else "QUIC")
+        elif diag.get("transport") == "webrtc":
+            parts.append("QUIC 回退至 WebRTC" if diag.get("quic_failure") else "WebRTC")
     if diag.get("reused"):
         parts.append("已复用直连")
     if job.get("delta_bytes"):

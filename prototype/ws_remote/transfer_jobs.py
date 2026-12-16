@@ -120,6 +120,8 @@ class Attempt:
     preferred: str | None = None
     data_start: float | None = None
     reused: bool = False
+    quic: bool = False
+    path_sent: bool = False
 
     def configure(self, routes):
         self.v2 = self.mode != "cleanup" and all(
@@ -130,10 +132,17 @@ class Attempt:
         if self.mode != "direct":
             return {"protocol": 2}
         self.pair = routes.pair(self.peers)
-        self.reuse_id, self.preferred, streams = self.pair.acquire(
-            self.peers["source"].device_id, time.monotonic(), fresh=self.job.get("_fresh", False)
+        self.quic = not self.job.get("_webrtc") and all(
+            c.info.get("file_quic") == 1 for c in self.peers.values()
         )
-        return dict(protocol=2, pair_id=self.pair.id, reuse_id=self.reuse_id,
+        transport = "quic" if self.quic else "webrtc"
+        self.job["diagnostics"]["transport"] = transport
+        if self.job.get("_webrtc"):
+            self.job["diagnostics"]["quic_failure"] = self.job["_webrtc"]
+        self.reuse_id, self.preferred, streams = self.pair.acquire(
+            self.peers["source"].device_id, time.monotonic(), fresh=self.job.get("_fresh", False), transport=transport
+        )
+        return dict(protocol=2, transport=transport, pair_id=self.pair.id, reuse_id=self.reuse_id,
                     preferred=self.preferred, streams=streams)
 
     def sample(self, msg):
@@ -393,6 +402,7 @@ class TransferJobs:
                                 _relay=False,
                                 _retry=0,
                                 _fresh=False,
+                                _webrtc=False,
                                 _due=0,
                                 _retain=0,
                                 _expires=time.time() + 86400,
@@ -424,6 +434,14 @@ class TransferJobs:
         # before falling back. Never reuse the failed channel on this attempt.
         if a.reused and not j.get("_fresh"):
             self.save(j, state="queued", _fresh=True, speed_bps=0, error=error[:200])
+            self.wake.set()
+            return
+        if a.quic:
+            # A fresh nonce and a new ready/go exchange keep both ends on the
+            # same protocol, even if only one native helper failed.
+            reason = j["diagnostics"].get("reason", "network")
+            self.save(j, state="queued", _webrtc=reason, _fresh=False,
+                      speed_bps=0, error="QUIC unavailable")
             self.wake.set()
             return
         if a.mode == "direct" and j["requested_route"] == "auto":
@@ -598,6 +616,12 @@ class TransferJobs:
                         for r in a.peers:
                             await a.send(r, "go", reuse=a.reused)
             elif op == "signal" and other in a.peers and isinstance(msg.get("signal"), dict):
+                if (a.quic and not a.reused and role == "target" and not a.path_sent
+                        and len(a.signaled) == 2 and msg["signal"].get("type") == "quic-path"
+                        and len(json.dumps(msg["signal"])) < 4096):
+                    a.path_sent = True
+                    await a.send(other, "signal", signal=msg["signal"])
+                    return
                 if role in a.signaled or len(json.dumps(msg["signal"])) > 40000:
                     self.interrupted(a, "invalid signal")
                     return
@@ -608,6 +632,8 @@ class TransferJobs:
             elif op == "connected" and a.mode == "direct" and (a.reused or len(a.signaled) == 2):
                 a.finish_handshake()
                 diag = j["diagnostics"]
+                if a.quic and msg.get("quic_path") in ("native", "ice"):
+                    diag["quic_path"] = msg["quic_path"]
                 if a.pair and type(msg.get("streams")) is int and 1 <= msg["streams"] <= 4:
                     diag["streams"] = msg["streams"]
                 if other in diag and msg.get("remote_mapping") in ("stable", "varies"):

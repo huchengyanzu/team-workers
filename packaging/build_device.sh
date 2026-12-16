@@ -17,12 +17,14 @@ esac
 echo "=== 打包设备端: $NAME (平台 $PLAT) ==="
 mkdir -p "$OUT"
 python3 -c 'import aiortc, cryptography' || { echo "Install requirements-p2p.txt in the build environment"; exit 1; }
+QUIC="$(python3 "$ROOT/packaging/build_quic.py")"
 TOOLS="$(python3 "$ROOT/packaging/prepare_tools.py")"
 cd "$SRC"
 
 # 单文件 + 内置执行内核/配置页；--add-data 源:目标（mac/linux 用 :）
 python3 -m PyInstaller --onefile --clean --noconfirm \
   --name "$NAME" \
+  --add-binary "$QUIC:." \
   --add-data "$TOOLS:toolchain" \
   --add-data "$SRC/../exec_server.py:." \
   --add-data "$SRC/ui/device.html:ui" \

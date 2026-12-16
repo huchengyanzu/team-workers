@@ -117,7 +117,7 @@ def _windows_ipv6(gatherer):
     # loop and its subprocess support intact. aioice uses (host, port) pairs.
     if sys.platform != "win32" or not isinstance(asyncio.get_running_loop(), asyncio.ProactorEventLoop):
         return
-    for protocol in getattr(gatherer._connection, "_protocols", ()):
+    for protocol in getattr(getattr(gatherer, "_connection", gatherer), "_protocols", ()):
         transport = protocol.transport
         if transport.get_extra_info("socket").family == socket.AF_INET6:
             transport.sendto = partial(_send_ipv6, transport.sendto)
@@ -127,6 +127,10 @@ def _route(pc, stats):
     # aiortc does not include data-only channels in RTCPeerConnection.getStats.
     # Use the selected ICE pair when available, never report candidate IPs.
     conn = getattr(pc.sctp.transport.transport, "_connection", None)
+    return ice_route(conn, stats)
+
+
+def ice_route(conn, stats):
     for pair in getattr(conn, "get_statistics", lambda: ())():
         if pair.selected:
             local = ipaddress.ip_address(pair.local_candidate.host)

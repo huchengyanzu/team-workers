@@ -564,6 +564,8 @@ function drawNetwork(details,j) {
   const timing=Number.isInteger(d.handshake_ms)?' · 直连耗时 '+d.handshake_ms+' ms':'';
   const lines=[];
   const measures=[];
+  if (d.transport==='quic') measures.push(d.quic_path==='ice'?'QUIC · 复用 ICE 端口':'QUIC');
+  if (d.transport==='webrtc') measures.push(d.quic_failure?'QUIC 未成功，已改用 WebRTC':'WebRTC');
   if (d.reused===true) measures.push('已复用直连');
   if (Number.isInteger(d.streams)) measures.push(d.streams+' 条数据流');
   if (Number.isInteger(d.first_payload_ms)) measures.push('发送首块 '+d.first_payload_ms+' ms');

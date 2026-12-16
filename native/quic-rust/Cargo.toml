@@ -1,0 +1,13 @@
+[package]
+name = "team-workers-quic"
+version = "0.1.0"
+publish = false
+edition = "2021"
+
+[dependencies]
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[profile.release]
+strip = true

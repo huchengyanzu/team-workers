@@ -26,7 +26,7 @@ python benchmarks/transport.py \
 
 - `--baseline` 会加载指定的 Python 模块作为独立对照组。`--peer` 可以另外指定被测模块，默认使用工作区的 `prototype/ws_remote/peer_transport.py`。
 - `webrtc` 使用被测模块的兼容接口。`webrtc-1`、`webrtc-2` 和 `webrtc-4` 使用新版分帧和对应数量的 WebRTC 数据通道，共用一条 SCTP 连接。
-- `tcp` 和 `quic` 通过 Swift 调用 macOS Network.framework。TCP 是明文基准，QUIC 使用单条加密流。两者只在此独立基准中启用。
+- `tcp` 和 `quic` 通过 Swift 调用 macOS Network.framework。TCP 是明文基准，QUIC 使用单条加密流。这两个基准仅用于单机对照。0.9.0 产品代码的测试见[互通报告](INTEROP.md)。
 - `tcp-file` 和 `quic-file` 逐块读取源文件并写入独立临时文件。接收完成后同步文件，再回读计算 SHA-256。Python 另行打开输出文件核对摘要，随后自动清理。系统文件缓存保持开启。
 - `--mib` 支持 1 到 256 MiB。`--seed` 默认为 710，使用 80 可与完整任务的大文件样本对齐。对比前应检查报告的字节数和 SHA-256 一致。
 

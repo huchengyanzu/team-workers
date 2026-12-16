@@ -81,11 +81,13 @@ version_file.write_text(f"""VSVersionInfo(
 """, encoding="utf-8")
 
 subprocess.run([sys.executable, "-c", "import aiortc, cryptography"], check=True)
+quic = runpy.run_path(str(BASE / "build_quic.py"))["build"]()
 tools = runpy.run_path(str(BASE / "prepare_tools.py"))["prepare"]()
 cmd = [
     sys.executable, "-m", "PyInstaller", "--onefile", "--clean", "--noconfirm",
     "--name", "team-workers-device-win",
     "--version-file", str(version_file),
+    "--add-binary", f"{quic};.",
     "--add-data", f"{tools};toolchain",
     "--add-data", f"{exec_server};.",
     "--add-data", f"{SRC / 'ui' / 'device.html'};ui",

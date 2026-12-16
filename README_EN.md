@@ -2,6 +2,8 @@
 
 English · [简体中文](README.md)
 
+[File transfers](docs/transfers.md) in 0.9.0 use Apple Network.framework on macOS 15+ and Rust Quinn on Windows and Linux. The same `transfer company:D:/project/ home:D:/project/` command tries QUIC first when both devices support it, then WebRTC and finally the Hub relay in automatic mode.
+
 In 0.8.0, [device transfers](docs/transfers.md) reuse direct connections, batch small files and send changed blocks on overwrite. The task center shows payload size, locally reused bytes and connection quality.
 
 With 0.7.1, set `TW_STUN_URL=stun:stun.example.com:3478` on the Hub using your own STUN hostname. The Hub supplies it to both devices for direct transfers. Expand a transfer in the task center to inspect mappings, handshake time and relay fallback reasons.

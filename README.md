@@ -2,6 +2,8 @@
 
 [English](README_EN.md) · 简体中文
 
+0.9.0 的[文件传输](docs/transfers.md)优先使用 QUIC。macOS 15 及以上使用 Apple Network.framework，Windows 和 Linux 使用 Rust Quinn。仍用 `transfer company:D:/项目/ home:D:/项目/`，自动模式下依次尝试 QUIC、WebRTC 和 Hub 中转。
+
 0.8.0 的[设备间传输](docs/transfers.md)可复用直连、合并小文件，并在覆盖时只发送变化的块。任务中心显示数据载荷、复用量和链路质量。
 
 0.7.1 支持由 Hub 统一下发[私服 STUN 配置](docs/transfers.md)，在任务中心查看公网映射、直连耗时和中转原因。

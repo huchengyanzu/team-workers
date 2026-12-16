@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import secrets
 import socket
@@ -227,6 +228,9 @@ async def smoke(binary, archive, root, *, session_zero=False):
                         raise RuntimeError("Transfer failed " + mode)
                     if (mode == "direct") != (done["relay_bytes"] == 0):
                         raise RuntimeError("Unexpected route")
+                    if mode == "direct" and (sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0]) >= 15):
+                        if done["diagnostics"].get("transport") != "quic" or not done["diagnostics"].get("quic_path"):
+                            raise RuntimeError(f"Packaged QUIC unavailable {done['diagnostics']}")
                     print("PASS packaged transfer", done["route"], done["bytes"], done["relay_bytes"],flush=True)
                 # Modify one byte without shifting the rest of the file.
                 changed = bytes([data[0] ^ 1]) + data[1:]

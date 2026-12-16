@@ -48,6 +48,15 @@ class TransferCLI(unittest.TestCase):
             self.assertIn(label, line)
         self.request.assert_not_called()
 
+    def test_protocol_only_describes_the_active_direct_route(self):
+        summary = cli._load_sibling("transfer_cli").summary
+        self.job.update(route="p2p-lan", diagnostics={"transport": "quic"})
+        self.assertIn("QUIC", summary(self.job))
+        self.job.update(diagnostics={"transport": "webrtc", "quic_failure": "network"})
+        self.assertIn("回退至 WebRTC", summary(self.job))
+        self.job.update(route="relay")
+        self.assertNotIn("WebRTC", summary(self.job))
+
     def test_launcher_on_path(self):
         result = subprocess.run(
             ["transfer", "--help"],

@@ -1,3 +1,9 @@
+FROM rust:1.94-bookworm AS quic
+WORKDIR /build
+COPY native/quic-rust/Cargo.toml native/quic-rust/Cargo.lock ./
+COPY native/quic-rust/src ./src
+RUN cargo build --locked --release
+
 FROM node:24-bookworm-slim AS node
 FROM python:3.13-slim-bookworm
 
@@ -28,6 +34,7 @@ WORKDIR /app
 # device.py 非 frozen 时 PROTOTYPE_DIR = 脚本目录.parent，从 parent import exec_server.py，
 # 若把 ws_remote 源码平铺到 /app 会导致 import 失败。
 COPY prototype /app/prototype
+COPY --from=quic /build/target/release/team-workers-quic /app/prototype/ws_remote/team-workers-quic
 
 COPY packaging/docker/docker-entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh && mkdir -p /config

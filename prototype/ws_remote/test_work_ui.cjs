@@ -74,6 +74,8 @@ const mock = {
   assert.match(fileText({route:'relay',fallback}),/自动切换到 Hub 中转.*直连握手超时.*未保存两端/);
   assert.match(fileText({route:'relay',requested_route:'relay'}),/指定 Hub 中转，未尝试直连/);
   assert.doesNotMatch(fileText({route:'local'}),/直连诊断|STUN/);
+  assert.match(fileText({route:'p2p',diagnostics:{transport:'quic',quic_path:'ice'}}),/QUIC · 复用 ICE 端口/);
+  assert.match(fileText({route:'p2p',diagnostics:{transport:'webrtc',quic_failure:'network'}}),/QUIC 未成功，已改用 WebRTC/);
   const source={host4:2,local6:1,global6:0,stun:'configured',srflx:1,mapping:'translated'};
   const target={host4:1,global6:2,stun:'off',srflx:0,mapping:'unknown'};
   const data=fileText({route:'relay',fallback,diagnostics:{source,target,reason:'one_mapping',handshake_ms:8000}});

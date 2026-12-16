@@ -100,6 +100,7 @@ docker compose -f packaging/docker/docker-compose.yml down
 
 ## 双架构说明
 
+- 0.9.0 的构建阶段使用 `rust:1.94-bookworm` 编译 Quinn。最终镜像只复制本机架构的辅助程序。
 - `python:3.13-slim-bookworm` 和 `node:24-bookworm-slim` 官方镜像含 amd64 / arm64 manifest，`docker build` 在本机自动匹配架构，无需额外参数。
 - 镜像内置 Python、pip、venv、Node.js、npm、npx，构建时运行自检。工具位于容器内，宿主环境与原有命令白名单不变。
 - arm64 NAS 首次构建可能较慢。请同步仓库根目录的 `requirements.txt`，镜像会安装 `websockets` 和 `psutil`。

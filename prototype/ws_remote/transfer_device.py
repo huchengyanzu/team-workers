@@ -11,12 +11,16 @@ import zlib
 from collections import deque
 
 import peer_transport
+import quic_transport
 import transfer_batch
 from transfer_files import Destination, Source
 
 
 def capabilities():
-    return {"file_jobs": 1, "file_protocol": 2, "file_p2p": peer_transport.available()}
+    info = {"file_jobs": 1, "file_protocol": 2, "file_p2p": peer_transport.available()}
+    if info["file_p2p"] and quic_transport.helper():
+        info["file_quic"] = 1
+    return info
 
 
 async def io(fn, *args):
@@ -449,7 +453,9 @@ class Job:
                         if link:
                             await link.close()
                             link = None
-                        link = await peer_transport.connect(
+                        connect = (quic_transport.connect if paired and self.args.get("transport") == "quic"
+                                   else peer_transport.connect)
+                        link = await connect(
                             self.sender, self.signal, self.signals.get, timeout=8, stun_server=self.stun,
                             tunnel_id=self.token.hex() if paired else None,
                             streams=self.args.get("streams", 1) if paired else 1,

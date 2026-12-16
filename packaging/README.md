@@ -2,6 +2,12 @@
 
 把本目录的程序拷到任意机器，**双击/运行即可**——不需要装 Python、不需要装依赖。首次运行后用浏览器填一次服务端地址和私钥，就永久上线（重启自动重连）。
 
+## QUIC 构建依赖（0.9.0）
+
+macOS 构建机使用 Swift 编译器和 macOS 15 或更高版本 SDK。Windows 与 Linux 需要 Rust 稳定版、Cargo 和对应的原生 C 编译工具链，已用 Rust 1.94.1 验证。构建脚本先生成对应平台的 `team-workers-quic`，然后封入设备端。终端用户无需安装编译器。Mac 运行系统低于 15 时自动使用 WebRTC。
+
+可运行 `python packaging/build_quic.py` 单独构建。交叉编译时可将 `TW_QUIC_PREBUILT` 设为对应目标架构的可信产物路径，打包后用 `packaging/smoke_release.py` 验证实际协议和内容。详见[传输验证说明](../benchmarks/INTEROP.md)。
+
 ## 三个平台
 
 | 平台 | 文件 | 运行方式 |

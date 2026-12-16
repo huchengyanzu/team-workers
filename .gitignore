@@ -23,6 +23,7 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+native/quic-rust/target/
 .venv/
 venv/
 build/
