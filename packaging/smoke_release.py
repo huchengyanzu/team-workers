@@ -48,15 +48,16 @@ async def smoke(binary, archive, root, *, session_zero=False):
         PYINSTALLER_RESET_ENVIRONMENT="1",
     )
 
-    async def work(*args):
+    async def command(*args):
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
             "-I",
+            "-X",
+            "utf8",
             str(cli),
             "--base",
             url,
             "--json",
-            "work",
             *args,
             cwd=root,
             env=env,
@@ -70,8 +71,11 @@ async def smoke(binary, archive, root, *, session_zero=False):
                 proc.kill()
                 await proc.wait()
         if proc.returncode:
-            raise RuntimeError(err.decode(errors="replace")[:220])
+            raise RuntimeError((err or out).decode(errors="replace")[:600])
         return json.loads(out)
+
+    async def work(*args):
+        return await command("work", *args)
 
     web = await asyncio.start_server(api.handle, "127.0.0.1", 0)
     url = "http://127.0.0.1:%d" % web.sockets[0].getsockname()[1]
@@ -80,13 +84,17 @@ async def smoke(binary, archive, root, *, session_zero=False):
         sample = root / "source.py"
         sample.write_text("import time\ntime.sleep(3)\nprint('smoke-ok')\n")
         python = "python" if os.name == "nt" else "python3"
+        shell = {"win32": "powershell", "darwin": "zsh"}.get(sys.platform, "bash")
+        filename = "test suite.ps1" if os.name == "nt" else "test suite"
+        script = root / filename
+        script.write_text("Write-Output $args[0]\n" if os.name == "nt" else 'printf "%s\\n" "$1"\n')
         cfg = root / "local.json"
         cfg.write_text(
             json.dumps(
                 dict(
                     device_id=did,
                     key=key,
-                    allowlist=[python],
+                    allowlist=[python, shell],
                     allowed_roots=[str(root)],
                     server_url="ws://127.0.0.1:%d" % ws_server.sockets[0].getsockname()[1],
                     recipes={
@@ -137,6 +145,19 @@ async def smoke(binary, archive, root, *, session_zero=False):
                         writer.close()
                         await writer.wait_closed()
                     print("PASS Session 0, local UI and Hub waiting for assistant")
+            capabilities = (await command("context", did))["cli"]
+            if capabilities["preferred"] != shell or capabilities["python"] != python:
+                raise RuntimeError(f"Unexpected CLI capabilities: {capabilities}")
+            literal = "spaces & $HOME ; *"
+            echo = await command("exec", "--shell", "auto", did, "--", str(script), literal)
+            if echo["stdout"].strip() != literal:
+                raise RuntimeError("Shell changed the script argument")
+            argv = [str(sample.with_name("argv.py")), "", "x y", 'a"b', "中文"]
+            Path(argv[0]).write_text("import json,sys;print(json.dumps(sys.argv[1:]))")
+            passed = await command("exec", "--script", "--argv-json", json.dumps(argv), did)
+            if json.loads(passed["stdout"]) != argv[1:]:
+                raise RuntimeError("Script arguments changed")
+            print(f"PASS preferred shell {shell}, Python and JSON argv")
             args = ("batch", "sample", did, "--key", "smoke", "--artifact", str(sample))
             started = asyncio.get_running_loop().time()
             run = await work(*args)

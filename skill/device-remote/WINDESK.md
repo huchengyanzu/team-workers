@@ -1,6 +1,6 @@
-# WinDesk 窗口验证（0.5.1）
+# WinDesk 窗口验证（0.6.0）
 
-日常构建、测试和巡检先用命令。需要验证实际界面时，使用已配对 Windows 设备的实时窗口共享。Hub、Windows 设备包和 Skill 都需要支持 WinDesk。Windows x64 包包含 .NET Framework 4.8 辅助程序，无需另装 WinDesk。截图解密需要控制端 Python 环境中的 `cryptography`。
+日常构建、测试和巡检先用命令。需要验证实际界面时，使用已配对 Windows 设备的实时窗口共享。Hub、Windows 设备包和 Skill 都需要支持 WinDesk。Windows x64 包包含 自包含的 .NET 10 桌面助手，无需另装运行时。用 `team-workers-device-win.exe --desktop-version` 查看内置版本。截图解密需要控制端 Python 环境中的 `cryptography`。
 
 ## 登录待命
 

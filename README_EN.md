@@ -2,6 +2,8 @@
 
 English · [简体中文](README.md)
 
+Version 0.6.0 bundles a self-contained .NET 10 desktop helper for Windows x64. Run `context` to inspect available interpreters. Both `exec` and `start` accept `--script` for script files on the device, `--shell` to select an interpreter, and `--argv-json` for literal argument arrays. See the [CLI guide](skill/device-remote/README.md#跨平台脚本).
+
 Version 0.5.1 adds a visible Windows standby panel at sign-in and desktop lock status. Use `windows-setup.ps1 -DesktopAssistant` locally to enable the panel, or add `-ManualOnly` to disable automatic launch. Registered offscreen rendering tests can run unattended through `work visual`. Sharing a real application window still requires local consent.
 
 Version 0.5.0 lets an existing Windows Session 0 client and an attended desktop assistant share one device ID. Sign in with the same Windows account, run `team-workers-device-win.exe --desktop-assistant` from the same installation without elevation and select a test window. Use `--web-port` if the local page uses a port other than 18770. Closing the assistant leaves background jobs running.

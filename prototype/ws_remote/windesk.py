@@ -15,7 +15,7 @@ from windesk_protocol import valid, MAX_REPLY, BLOCK
 class WinDesk:
     def __init__(self, *, local_ui=True):
         self.local_ui = local_ui
-        self.exe = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "WinDesk.exe"
+        self.exe = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "TeamWorkers.Desktop.exe"
         self.installed = sys.platform == "win32" and self.exe.is_file()
         self._proc = None
         self._busy = threading.Lock()

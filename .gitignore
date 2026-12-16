@@ -39,3 +39,7 @@ dist/
 
 # ---- 日志 ----
 *.log
+
+# .NET Windows desktop helper
+prototype/ws_remote/windows/bin/
+prototype/ws_remote/windows/obj/

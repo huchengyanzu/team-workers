@@ -12,6 +12,12 @@
 
 > 单文件内置：执行内核（4 工具）、文件工具、Web 配置页。默认配置文件 `device.json` 位于当前用户的应用数据目录，可在配置页修改。使用 `--config` 时以指定路径为准。
 
+## Windows 桌面助手构建
+
+0.6.0 使用 `prototype/ws_remote/windows/TeamWorkers.Desktop.csproj` 和 .NET 10 SDK。请在 Windows x64 构建机安装 SDK、Anaconda 和下文的 Python 打包依赖。执行 `python packaging/build_win.py` 会先运行离线协议和授权规则测试，再把自包含的桌面助手装入设备单文件程序。用户侧无需单独安装 .NET。更新包含的运行时需要用已更新的 SDK 重新发布。
+
+使用 `team-workers-device-win.exe --desktop-version` 可检查内置助手的 .NET 运行时。此命令不会读取设备配置、连接 Hub 或打开共享面板。`--version` 仍显示整个设备端的版本。
+
 ## Windows 后台与桌面助手
 
 已有 Session 0 后台时，用同一账号登录普通桌面，在设备程序目录运行 `.\windows-setup.ps1 -DesktopAssistant` 可添加开始菜单快捷方式和当前用户的登录待命面板。追加 `-ManualOnly` 可取消面板自动启动。待命面板独立于原有后台，直到本机点击选择窗口才发起连接。也可运行 `.\windows-launch.ps1 -Mode assistant` 或 `.\team-workers-device-win.exe --desktop-assistant`。本机配置页的默认端口是 18770。使用其他端口时给脚本传 `-WebPort`，给设备程序传 `--web-port`。详情见 [窗口验证](../skill/device-remote/WINDESK.md)。

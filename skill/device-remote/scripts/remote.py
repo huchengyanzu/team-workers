@@ -509,17 +509,86 @@ def wait_for_task(args, obj):
     return obj
 
 
+def _command_options(parser):
+    parser.add_argument("--argv-json", metavar="ARRAY", help="用 JSON 字符串数组传入命令和参数，保留空串和引号")
+    parser.add_argument("--script", action="store_true", help="按目标机脚本扩展名选择解释器，后接绝对路径与参数")
+    parser.add_argument("--shell", choices=("auto", "pwsh", "powershell", "bash", "zsh", "sh"),
+                        help="用指定解释器运行目标机脚本，auto 使用设备已启用的首选 Shell")
+
+
+def _argv(args):
+    command = list(args.command or [])
+    if command and command[0] == "--":
+        command = command[1:]
+    raw = getattr(args, "argv_json", None)
+    if raw is None:
+        return command
+    if command:
+        raise RemoteError("--argv-json 与位置命令只能选一个", kind="rejected")
+    try:
+        command = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise RemoteError("--argv-json 需要合法 JSON 字符串数组", kind="rejected") from exc
+    if (not isinstance(command, list) or not command
+            or any(not isinstance(item, str) or "\x00" in item for item in command)
+            or not command[0]):
+        raise RemoteError("--argv-json 需要非空命令和字符串参数", kind="rejected")
+    return command
+
+
+def _target_command(args, device, command):
+    """Select an already bound interpreter. Keep script arguments as individual argv elements."""
+    shell = getattr(args, "shell", None)
+    if not shell and not getattr(args, "script", False):
+        return command
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    info = device.get("info") or {}
+    cli = info.get("cli") or {}
+    if cli.get("version") != 1:
+        raise RemoteError("设备尚未上报 CLI 能力，请更新设备端或使用普通命令", kind="unavailable")
+    windows = info.get("platform") == "Windows"
+    path = (PureWindowsPath if windows else PurePosixPath)(command[0])
+    if not path.is_absolute() or (windows and not re.fullmatch(r"[A-Za-z]:", path.drive)):
+        raise RemoteError("请提供目标设备本地脚本的绝对路径", kind="rejected")
+    suffix = path.suffix.lower()
+    engines = cli.get("shells") or []
+    if suffix == ".py" and shell in (None, "auto"):
+        python = cli.get("python")
+        if python in ("python3", "python", "py"):
+            return ([python, "-3"] if python == "py" else [python]) + command
+        raise RemoteError("目标设备没有已启用的 Python", kind="unavailable")
+    if shell in (None, "auto"):
+        choices = {".ps1": ("pwsh", "powershell"), ".bash": ("bash",),
+                   ".zsh": ("zsh",), ".sh": ("sh", "bash")}
+        if suffix in choices:
+            shell = next((s for s in choices[suffix] if s in engines), None)
+        elif shell == "auto":
+            shell = cli.get("preferred")
+        else:
+            raise RemoteError("不支持的脚本类型，请指定 --shell", kind="rejected")
+    if shell not in ("pwsh", "powershell", "bash", "zsh", "sh") or shell not in engines:
+        raise RemoteError("目标设备没有启用所需解释器，请用 context 检查 CLI 能力", kind="unavailable")
+    if shell in ("pwsh", "powershell"):
+        if suffix != ".ps1":
+            raise RemoteError("PowerShell 脚本必须使用 .ps1", kind="rejected")
+        return [shell, "-NoProfile", "-NonInteractive", "-File", *command]
+    if suffix in (".ps1", ".py") or (suffix in (".bash", ".zsh") and suffix != "." + shell):
+        raise RemoteError("脚本类型与指定解释器不匹配", kind="rejected")
+    return [shell, "--", *command]
+
+
 def cmd_exec(args: argparse.Namespace) -> Dict[str, Any]:
     """解析目标并下发 exec，返回带机器、输出、退出码和双耗时的统一回执。"""
     started = time.monotonic()
-    command: List[str] = list(args.command or [])
-    # 兼容不同 Python 版本：若分隔符 "--" 被保留，去掉它。
-    if command and command[0] == "--":
-        command = command[1:]
     option_error = None
+    try:
+        command = _argv(args)
+    except RemoteError as exc:
+        command, option_error = [], str(exc)
     # argparse.REMAINDER 会吞掉设备名之后的选项；兼容常见的
     # `exec dev-xxxx --expect-hostname HOST -- cmd ...` 写法。
-    if (command and command[0] == "--expect-hostname"
+    if (getattr(args, "argv_json", None) is None and command and command[0] == "--expect-hostname"
             and getattr(args, "expect_hostname", None) is None):
         if len(command) < 2:
             option_error = "--expect-hostname 缺少主机名"
@@ -553,6 +622,7 @@ def cmd_exec(args: argparse.Namespace) -> Dict[str, Any]:
         device = resolve_device(args.base, args.token, args.device_id,
                                 getattr(args, "expect_hostname", None))
         receipt["target"] = _device_target(device)
+        command = receipt["command"] = _target_command(args, device, command)
         body = {
             "device_id": device["device_id"],
             "tool": "exec",
@@ -627,9 +697,10 @@ def cmd_job(args):
     device = resolve_device(args.base, args.token, args.device_id, args.expect_hostname)
     tool = {"start": "start_job", "job": "query_job", "cancel": "cancel_job"}[args.cmd]
     if args.cmd == "start":
-        if not args.command:
+        command = _argv(args)
+        if not command:
             raise RemoteError("缺少要执行的命令")
-        fields = {"command": args.command, "timeout": args.timeout, "mode": args.mode}
+        fields = {"command": _target_command(args, device, command), "timeout": args.timeout, "mode": args.mode}
         if args.ack_risk:
             fields["ack_risk"] = True
     else:
@@ -1385,6 +1456,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("list", help="列出所有设备（ID/名称/平台/状态/最后心跳）")
 
     p_exec = sub.add_parser("exec", help="下发 exec：exec [--expect-hostname HOST] <设备ID或名称> -- <命令>")
+    _command_options(p_exec)
     p_exec.add_argument("--expect-hostname", default=None,
                         help="期望主机名，精确匹配 info.hostname，不匹配则拒发")
     p_exec.add_argument("--timeout", type=_timeout, help="设备执行时限（秒），不改变 HTTP 同步等待时限")
@@ -1428,6 +1500,7 @@ def build_parser() -> argparse.ArgumentParser:
         job.add_argument("--expect-hostname")
         job.add_argument("device_id")
         if op == "start":
+            _command_options(job)
             job.add_argument("--mode", choices=("current", "normal", "admin", "desktop"), default="current")
             job.add_argument("--timeout", type=_timeout, default=3600)
             job.add_argument("--ack-risk", action="store_true")
@@ -1539,7 +1612,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 _http_error=_http_error, publish=_atomic_publish, dump_json=dump_json))
         elif args.cmd == "context":
             device = resolve_device(args.base, args.token, args.device_id)
-            dump_json({"target": _device_target(device), "execution": (device.get("info") or {}).get("execution")})
+            info = device.get("info") or {}
+            dump_json({"target": _device_target(device), "execution": info.get("execution"), "cli": info.get("cli")})
         elif args.cmd == "list":
             cmd_list(args)
         elif args.cmd == "exec":

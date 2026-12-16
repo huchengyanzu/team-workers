@@ -95,6 +95,29 @@ python3 scripts/remote.py register-confirm user@example.com 123456 'Str0ng!Pass2
 - **典型症状**：`ConnectionResetError [WinError 64/10054]`、`ssl.SSLError`、`Tunnel connection failed: 502`、设备一直 offline。先确认 OpenSSL 版本，再确认网络出口/代理放行 `hub.example.com:443`；代理拦截该域名时任何版本都连不上。
 - **不要降级到 OpenSSL 3.0.x**：那正是会失败的栈；应升到 3.5.x 或直接使用官方包。
 
+## 跨平台脚本
+
+`exec` 同步返回，`start` 返回后台任务编号。省略脚本选项时直接执行命令和参数。示例在控制端 Skill 根目录运行，请替换设备名称和目标机脚本绝对路径。
+
+```sh
+python3 scripts/remote.py context build-win
+python3 scripts/remote.py exec --script build-win -- 'C:\Build Tools\check.ps1' '测试 1'
+python3 scripts/remote.py start --shell auto build-mac -- '/Users/build/project/verify' Release
+python3 scripts/remote.py exec --shell bash build-linux -- /srv/project/test.sh 'a b'
+python3 scripts/remote.py exec --script --argv-json '["/srv/project/check.py","","中文 路径","a\"b"]' build-linux
+```
+
+`context` 的 `cli` 对象只列出设备启动时已绑定的解释器名称，不上传安装路径。`cli.preferred` 在 Windows 优先 pwsh、powershell，在 macOS 优先 zsh、bash、sh，在 Linux 优先 bash、sh、zsh。没有可用项时为 `null`。
+
+| 选项 | 解释器选择 |
+| --- | --- |
+| `--script` | `.ps1` 优先 PowerShell 7，其次 Windows PowerShell。`.bash`、`.zsh` 采用对应解释器。`.sh` 优先 sh，其次 bash。`.py` 用设备上报的 Python。 |
+| `--shell auto` | 先按上述扩展名选择。未识别扩展名时使用目标系统的首选 Shell。PowerShell 只接受 `.ps1`。 |
+| `--shell bash` 等 | 显式选择 bash、zsh、sh、pwsh 或 powershell。与脚本类型冲突时拒绝下发。 |
+| `--argv-json` | 提供包含命令名或脚本路径的 JSON 字符串数组。可配合脚本选项使用，与位置命令互斥。 |
+
+所有选项放在设备 ID 前。脚本已在目标机上，参数逐项传入，命令行不会拼接为脚本文本。PowerShell 使用 `-NoProfile -NonInteractive -File` 并遵循现有执行策略。旧设备仍可用普通命令。新选项不改变原有设备权限，解释器需要已在设备本地配置中启用。仅在确实需要脚本的设备上启用对应解释器。
+
 ## 命令示例
 
 ```bash

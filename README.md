@@ -2,6 +2,8 @@
 
 [English](README_EN.md) · 简体中文
 
+0.6.0 的 Windows x64 程序内置自包含的 .NET 10 桌面助手。三端 CLI 可查询已启用的解释器，按目标系统和脚本扩展名选择运行方式，同步和后台任务共用参数处理。参见[跨平台脚本](skill/device-remote/README.md#跨平台脚本)。
+
 0.5.1 新增[登录待命和桌面状态](skill/device-remote/WINDESK.md)及[离屏图形回归](skill/device-remote/WORK.md#离屏图形回归)。已登记的应用测试可以在无人操作时比较渲染结果。查看真实桌面上的测试窗口仍需本机选择。
 
 0.5.0 支持 [Windows 后台与桌面助手](docs/windows-0.5.0.md)共用一个设备 ID。已有 Session 0 后台的用户可在同账号普通桌面运行 `team-workers-device-win.exe --desktop-assistant`，按需共享一个测试窗口。关闭助手后，后台任务继续执行。

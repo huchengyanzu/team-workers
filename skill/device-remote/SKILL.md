@@ -45,6 +45,10 @@ python3 scripts/remote.py register-confirm user@example.com <6位验证码> 'Str
 - 典型失败：`ConnectionResetError [WinError 64/10054]`、`ssl.SSLError`、`Tunnel connection failed: 502`、设备持续 offline。先查 OpenSSL 版本，再查网络/代理是否放行 `hub.example.com:443`；代理拦截该域名时任何版本都连不上。
 - token 错误是 401、设备离线是 409；出现上述 TLS/网络报错时不要误判为 token 问题。
 
+## 跨平台命令
+
+普通命令使用 `exec` 或 `start` 直接传参数。0.6.0 起可用 `context` 查看设备实际启用的解释器。运行目标机现有脚本时，在设备 ID 前指定 `--script` 按扩展名选择，或用 `--shell` 指定解释器。跨系统传递包含空格、引号和空串的参数可用 `--argv-json`。详见 [跨平台脚本](README.md#跨平台脚本)。
+
 ## 命令清单
 
 | 命令 | 用法 | 要点 |

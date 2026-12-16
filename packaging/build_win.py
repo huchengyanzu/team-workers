@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在 Windows 本机重新打包设备端单文件 exe。
+"""在 Windows 本机用 .NET 10 SDK 和 Anaconda 重新打包设备端单文件 exe。
 
 用法（Windows PowerShell，务必用 anaconda python）：
     %USERPROFILE%\\anaconda3\\python.exe build_win.py
@@ -89,22 +89,23 @@ cmd = [
     "--add-data", f"{SRC / 'ui' / 'theme.css'};ui",
 ]
 if sys.platform == "win32":
-    # Build locally against the desktop .NET Framework included with Windows.
-    framework = Path(os.environ["SystemRoot"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319"
-    helper = WS / "WinDesk.exe"
-    compiler = [
-        str(framework / "csc.exe"), "/nologo", "/platform:x64", "/codepage:65001", "/optimize+",
-        "/lib:" + str(framework / "WPF"),
-        "/r:System.dll,System.Core.dll,System.Drawing.dll,System.Windows.Forms.dll,System.Web.Extensions.dll",
-        "/r:WindowsBase.dll,UIAutomationClient.dll,UIAutomationTypes.dll",
-    ]
-    source = str(SRC / "WinDesk.cs")
-    checks = WS / "WinDeskChecks.exe"
-    subprocess.run([*compiler, "/main:WinDeskChecks", "/out:" + str(checks), source,
-                    str(BASE / "WinDeskChecks.cs")], check=True)
-    subprocess.run([str(checks)], check=True)
-    subprocess.run([*compiler, "/target:winexe", "/out:" + str(helper), source], check=True)
-    cmd += ["--add-binary", f"{helper};."]
+    project = SRC / "windows" / "TeamWorkers.Desktop.csproj"
+    checks = WS / "desktop-checks"
+    publish = WS / "desktop-runtime"
+    name = "TeamWorkers.Desktop.exe"
+    # PowerShell Start-Process -Wait also waits for descendant build servers.
+    common = [str(project), "-c", "Release", "--nologo", "--disable-build-servers",
+              f"-p:Version={version}"]
+    subprocess.run(["dotnet", "build", *common, "-p:OfflineChecks=true", "-o", str(checks)], check=True)
+    subprocess.run([str(checks / name)], check=True, timeout=30)
+    subprocess.run(["dotnet", "publish", *common, "--self-contained", "true", "-o", str(publish)], check=True)
+    helper = publish / name
+    # Exercise the published WinExe with redirected output, as used by the Python client.
+    runtime = subprocess.check_output([str(helper), "--runtime-version"], timeout=45).strip()
+    if not runtime.startswith(b"10."):
+        raise RuntimeError("Expected a self-contained .NET 10 desktop helper")
+    print("Desktop runtime", runtime.decode("ascii"), flush=True)
+    cmd += ["--add-data", f"{helper};."]
     cmd += ["--add-binary", f"{libssl};.", "--add-binary", f"{libcrypto};.",
             "--add-binary", f"{libffi};."]
 cmd += [
@@ -129,4 +130,10 @@ cmd += [
 
 print("打包（env: %s）：" % sys.version.split()[0], " ".join(str(c) for c in cmd), flush=True)
 subprocess.run(cmd, cwd=str(SRC), check=True)
-print("完成：", OUT / "team-workers-device-win.exe")
+binary = OUT / "team-workers-device-win.exe"
+if sys.platform == "win32":
+    embedded = subprocess.check_output([str(binary), "--desktop-version"], timeout=90).strip()
+    if embedded != runtime:
+        raise RuntimeError("Bundled desktop runtime mismatch")
+    print("Verified embedded .NET", embedded.decode("ascii"))
+print("完成：", binary)

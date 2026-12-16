@@ -1,8 +1,8 @@
-// Compile with the helper and /main:WinDeskChecks. No desktop or network access.
+// Compile with the helper and /main:DesktopChecks. No desktop or network access.
 using System;
 using System.Runtime.InteropServices;
 
-internal static partial class WinDesk
+internal static partial class DesktopAssistant
 {
     static void Refused(string id, long now, string expected)
     {
@@ -17,6 +17,16 @@ internal static partial class WinDesk
 
     internal static void CheckOffline()
     {
+        Need(Environment.Version.Major == 10, "runtime");
+        Need(ParseRequest("{\"op\":\"status\"}").op == "status", "status");
+        var sample = ParseRequest("{\"op\":\"click\",\"x\":12,\"y\":31,\"key\":\"abc\",\"frame\":\"a\"}");
+        Need(sample.x == 12 && sample.y == 31 && sample.key == "abc", "wire format");
+        foreach (var bad in new[] { "null", "{}", "{\"op\":\"exec\"}", "{\"op\":\"status\",\"extra\":1}" })
+        {
+            try { ParseRequest(bad); }
+            catch (System.Text.Json.JsonException) { continue; }
+            throw new Exception("Unexpected input accepted");
+        }
         frame = "example";
         frameExpires = 30000;
         Refused(frame, 1000, "VIEW_ONLY");
@@ -50,11 +60,11 @@ internal static partial class WinDesk
     }
 }
 
-internal class WinDeskChecks
+internal class DesktopChecks
 {
     public static void Main()
     {
-        WinDesk.CheckOffline();
-        Console.WriteLine("PASS WinDesk lock states, read-only, mismatched, expired and consumed frames");
+        DesktopAssistant.CheckOffline();
+        Console.WriteLine("PASS DesktopAssistant lock states, read-only, mismatched, expired and consumed frames");
     }
 }

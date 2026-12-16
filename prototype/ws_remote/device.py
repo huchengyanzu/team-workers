@@ -76,11 +76,13 @@ def collect_info(desk=None) -> dict:
     return info
 
 
-def heartbeat_info(cfg, desk=None):
+def heartbeat_info(cfg, desk=None, executor=None):
     info = collect_info(desk) if desk else collect_info()
     if cfg.get("platform"):
         info["label"] = cfg["platform"]
     info["recipes"] = recipe_catalog(cfg)
+    if executor is not None:
+        info["cli"] = executor.cli_capabilities()
     return info
 
 
@@ -128,7 +130,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                     return
                 await asyncio.sleep(5)
                 continue
-        info = await asyncio.to_thread(heartbeat_info, cfg, desk)
+        info = await asyncio.to_thread(heartbeat_info, cfg, desk, server.executor)
         state.status = "connecting"
         try:
             # proxy=None：显式禁用系统代理。设备直连公网服务端，不走本机代理；
@@ -178,7 +180,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                                 await asyncio.sleep(20)
                             try:
                                 await ws.send(json.dumps({
-                                    "type": "heartbeat", "info": await asyncio.to_thread(heartbeat_info, cfg, desk),
+                                    "type": "heartbeat", "info": await asyncio.to_thread(heartbeat_info, cfg, desk, server.executor),
                                 }, ensure_ascii=False))
                             except Exception:
                                 return
@@ -418,6 +420,8 @@ def main() -> None:
     ap.add_argument("--once", action="store_true", help="只连接一次，断开即退出（测试用）")
     ap.add_argument("--web-port", type=int, default=0,
                     help="本地配置页端口；0=自动选 18770（被占用则 18771…），-1=禁用")
+    ap.add_argument("--desktop-version", action="store_true",
+                    help="显示内置 Windows 桌面助手的 .NET 运行时版本并退出")
     ap.add_argument("--desktop-standby", action="store_true",
                     help="登录后打开本机待命面板，点击选择后才连接后台")
     ap.add_argument("--desktop-assistant", action="store_true",
@@ -430,6 +434,13 @@ def main() -> None:
     ap.add_argument("--no-browser", action="store_true",
                     help="不自动打开浏览器（开机自启/后台运行时用）")
     args = ap.parse_args()
+    if args.desktop_version:
+        helper = WinDesk()
+        if not helper.installed:
+            ap.error("此设备包未包含 Windows 桌面助手")
+        runtime = subprocess.check_output([str(helper.exe), "--runtime-version"], timeout=45)
+        print(runtime.decode("ascii").strip())
+        return
     if args.desktop_assistant or args.desktop_standby:
         if args.config or args.no_web or args.once or not 0 <= args.web_port <= 65535:
             ap.error("桌面助手只接受后台的本机端口 --web-port")

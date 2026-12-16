@@ -633,6 +633,21 @@ class Executor:
 
     # ---------- 公共工具 ----------
 
+    def cli_capabilities(self) -> dict:
+        """Only advertise known interpreter aliases bound by this executor."""
+        preferred = (("pwsh", "powershell") if self.windows_mode else
+                     ("zsh", "bash", "sh") if sys.platform == "darwin" else
+                     ("bash", "sh", "zsh"))
+        shells = [name for name in dict.fromkeys((*preferred, "pwsh", "powershell", "bash", "zsh", "sh"))
+                  if name in self._executables]
+        python = ("python", "python3", "py") if self.windows_mode else ("python3", "python")
+        return {
+            "version": 1,
+            "shells": shells,
+            "preferred": next((name for name in preferred if name in shells), None),
+            "python": next((name for name in python if name in self._executables), None),
+        }
+
     def _prepare(self, command) -> list[str]:
         argv = split_command(command, windows=self.windows_mode)
         if not argv:
