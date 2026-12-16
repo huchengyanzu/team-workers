@@ -1,4 +1,11 @@
-FROM python:3.11-slim
+FROM node:24-bookworm-slim AS node
+FROM python:3.13-slim-bookworm
+
+# Docker selects the native image for amd64 / arm64. Keep the container policy unchanged.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
 # chroot(coreutils) + docker CLI 合并为一次 apt 调用，减少镜像层：
 #   - coreutils 提供 chroot：exec 通道用它进入 /host 执行宿主命令；
@@ -10,6 +17,10 @@ RUN apt-get update \
 # 与三端的第三方依赖保持一致；锁定版本便于 amd64 / arm64 复现
 COPY requirements.txt /tmp/team-workers-requirements.txt
 RUN pip install --no-cache-dir -r /tmp/team-workers-requirements.txt
+
+RUN python -m pip --version && python -m venv /tmp/check-venv \
+ && /tmp/check-venv/bin/python -m pip --version && rm -rf /tmp/check-venv \
+ && node --version && npm --version && npx --version
 
 WORKDIR /app
 

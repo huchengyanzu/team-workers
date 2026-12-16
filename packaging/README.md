@@ -22,11 +22,24 @@
 
 已有 Session 0 后台时，用同一账号登录普通桌面，在设备程序目录运行 `.\windows-setup.ps1 -DesktopAssistant` 可添加开始菜单快捷方式和当前用户的登录待命面板。追加 `-ManualOnly` 可取消面板自动启动。待命面板独立于原有后台，直到本机点击选择窗口才发起连接。也可运行 `.\windows-launch.ps1 -Mode assistant` 或 `.\team-workers-device-win.exe --desktop-assistant`。本机配置页的默认端口是 18770。使用其他端口时给脚本传 `-WebPort`，给设备程序传 `--web-port`。详情见 [窗口验证](../skill/device-remote/WINDESK.md)。
 
+## 内置脚本环境
+
+| 设备端 | 脚本运行时 | 随包工具 |
+| --- | --- | --- |
+| Windows x64、macOS Apple Silicon、Linux x86_64（glibc） | CPython 3.13.18 | pip、venv、标准库 |
+| 同上 | Node.js 24.24.0 | npm、npx |
+
+设备执行脚本，Hub 负责任务调度。各平台的设备包只包含本平台文件。首次连接或运行设备程序的 `--runtime-check` 时，程序校验压缩包并解压到当前用户数据目录的 `runtimes` 子目录，按清单摘要复用。自检无需配对，检查工具版本、常用标准库及新虚拟环境的 pip。不会改动系统 PATH。
+
+首次配置页预选内置命令，保存前可以取消。升级沿用原白名单。已启用的 `python`、`python3`、`pip`、`pip3`、`node`、`npm`、`npx` 按名称使用随包环境。要固定使用已有项目解释器，可配置并调用其绝对路径。使用 `python -m venv` 隔离项目依赖。第三方库、Git、编译器和浏览器不随包提供，离线安装第三方包需另备 wheel 或 npm 缓存。运行时升级会更换目录，不要把项目文件存进该目录。
+
+构建机使用 Python 3.11.4+（支持 tar 的 data 过滤器）。构建脚本按本机平台和架构读取 `runtimes.lock.json`，从 Python Build Standalone 和 Node.js 官方发布目录取对应文件，验证 SHA-256 后打包。默认缓存为 `packaging/dist/runtime-cache`，也可以通过 `TW_RUNTIME_CACHE` 指向预置缓存。升级运行时需更新锁文件并在三端复测。Windows 的自包含 .NET 10 仅供桌面助手使用。
+
 ## 版本和运行状态
 
 本机配置页显示运行中的客户端版本。三端命令行均可用 `--version` 检查文件版本。Windows 文件属性和 macOS App 使用同一版本源 `prototype/ws_remote/tw_version.py`。管理台「设备」可查看最后心跳、版本和会话，点「诊断」查看资源及依赖。版本比较以 Hub 的运行版本为参考，升级前请核对下载中心目标平台的包，升级后以新心跳为准。
 
-设备每 20 秒随心跳上报 CPU、内存、用户主目录所在磁盘空间及所有网卡合计收发速率。CPU 和网速需要两个采样点，缺少 `psutil` 或系统限制读取时相应数据不可用。依赖检查仅检查 PATH 中的固定工具名，不执行工具、不上传路径，也不代表已获准执行。
+设备每 20 秒随心跳上报 CPU、内存、用户主目录所在磁盘空间及所有网卡合计收发速率。CPU 和网速需要两个采样点，缺少 `psutil` 或系统限制读取时相应数据不可用。依赖检查结合内置清单与 PATH 中的固定工具名，不执行工具、不上传路径，也不代表已获准执行。
 
 ## 首次配置（三端相同）
 

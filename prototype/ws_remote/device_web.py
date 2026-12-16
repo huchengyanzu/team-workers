@@ -131,6 +131,7 @@ class DeviceState:
             "display_name": cfg.get("display_name", ""),
             "platform": cfg.get("platform", ""),
             "allowlist": cfg.get("allowlist", []),
+            "new_install_with_tools": bool(not cfg and getattr(sys, "frozen", False)),
             "allowed_roots": cfg.get("allowed_roots", []),
         }
 

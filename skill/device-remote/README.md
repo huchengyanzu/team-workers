@@ -101,17 +101,19 @@ python3 scripts/remote.py register-confirm user@example.com 123456 'Str0ng!Pass2
 
 ```sh
 python3 scripts/remote.py context build-win
+python3 scripts/remote.py exec build-win -- pip --version
+python3 scripts/remote.py exec --script build-linux -- /srv/project/test.mjs
 python3 scripts/remote.py exec --script build-win -- 'C:\Build Tools\check.ps1' '测试 1'
 python3 scripts/remote.py start --shell auto build-mac -- '/Users/build/project/verify' Release
 python3 scripts/remote.py exec --shell bash build-linux -- /srv/project/test.sh 'a b'
 python3 scripts/remote.py exec --script --argv-json '["/srv/project/check.py","","中文 路径","a\"b"]' build-linux
 ```
 
-`context` 的 `cli` 对象只列出设备启动时已绑定的解释器名称，不上传安装路径。`cli.preferred` 在 Windows 优先 pwsh、powershell，在 macOS 优先 zsh、bash、sh，在 Linux 优先 bash、sh、zsh。没有可用项时为 `null`。
+`context` 返回的 `cli.bundled` 给出内置版本，`cli.enabled` 是实际允许的内置命令名，不上传安装路径。`cli.preferred` 在 Windows 优先 pwsh、powershell，在 macOS 优先 zsh、bash、sh，在 Linux 优先 bash、sh、zsh。没有可用项时为 `null`。
 
 | 选项 | 解释器选择 |
 | --- | --- |
-| `--script` | `.ps1` 优先 PowerShell 7，其次 Windows PowerShell。`.bash`、`.zsh` 采用对应解释器。`.sh` 优先 sh，其次 bash。`.py` 用设备上报的 Python。 |
+| `--script` | `.ps1` 优先 PowerShell 7，其次 Windows PowerShell。`.bash`、`.zsh` 采用对应解释器。`.sh` 优先 sh，其次 bash。`.py` 用设备上报的 Python。使用内置 Node.js 可运行 .js、.mjs 和 .cjs 文件。 |
 | `--shell auto` | 先按上述扩展名选择。未识别扩展名时使用目标系统的首选 Shell。PowerShell 只接受 `.ps1`。 |
 | `--shell bash` 等 | 显式选择 bash、zsh、sh、pwsh 或 powershell。与脚本类型冲突时拒绝下发。 |
 | `--argv-json` | 提供包含命令名或脚本路径的 JSON 字符串数组。可配合脚本选项使用，与位置命令互斥。 |

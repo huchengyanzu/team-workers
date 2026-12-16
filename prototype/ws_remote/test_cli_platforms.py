@@ -66,6 +66,18 @@ class CliTests(unittest.TestCase):
         with self.assertRaises(remote.RemoteError):
             self.command(self.target("Linux", ["bash"]), "/test.zsh", shell="bash")
 
+    def test_node_requires_enabled_alias(self):
+        device = self.target("Linux", ["bash"])
+        for ext in ("js", "mjs", "cjs"):
+            path = "/work/test script." + ext
+            device["info"]["cli"]["enabled"] = ["npm"]
+            with self.assertRaises(remote.RemoteError):
+                self.command(device, path, shell="auto")
+            device["info"]["cli"]["enabled"] = ["node"]
+            self.assertEqual(self.command(device, path, "x & y"), ["node", path, "x & y"])
+            with self.assertRaises(remote.RemoteError):
+                self.command(device, path, shell="bash")
+
     def test_invalid_arg_arrays(self):
         for raw in ("{}", "null", "[]", '[""]', '["echo",1]', r'["echo","\u0000"]', "not json"):
             with self.assertRaises(remote.RemoteError):

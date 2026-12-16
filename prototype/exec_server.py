@@ -596,7 +596,7 @@ class Executor:
 
     def __init__(self, allowlist=None, max_output_bytes: int | None = None,
                  default_timeout: float | None = None, windows_mode: bool | None = None,
-                 max_concurrency: int | None = None):
+                 max_concurrency: int | None = None, toolchain=None):
         # windows_mode 默认按当前系统判断；测试可在 macOS 上显式传 True 模拟 Windows 分支，
         # 真机部署时也可用 EXEC_WINDOWS_MODE=1 强制（见 README「Windows 上还要验什么」）。
         forced = os.environ.get("EXEC_WINDOWS_MODE")
@@ -607,7 +607,10 @@ class Executor:
         raw_allowlist = (set(allowlist) if allowlist is not None
                          else parse_allowlist(os.environ.get("EXEC_ALLOWLIST"), platform=platform_name))
         self.allowlist = normalize_allowlist(raw_allowlist, windows_mode=self.windows_mode)
-        self._executables = bind_executables(self.allowlist)
+        self._tools = toolchain
+        self._prefixes = {name: argv for name, argv in toolchain.commands.items()
+                          if name in self.allowlist} if toolchain else {}
+        self._executables = bind_executables(self.allowlist - self._prefixes.keys())
         self.output_fallback_encoding = (
             os.environ.get("EXEC_OUTPUT_FALLBACK_ENCODING") or locale.getpreferredencoding(False)
         )
@@ -645,7 +648,8 @@ class Executor:
             "version": 1,
             "shells": shells,
             "preferred": next((name for name in preferred if name in shells), None),
-            "python": next((name for name in python if name in self._executables), None),
+            "python": next((name for name in python if name in self._prefixes or name in self._executables), None),
+            **({"bundled": self._tools.versions, "enabled": sorted(self._prefixes)} if self._tools else {}),
         }
 
     def _prepare(self, command) -> list[str]:
@@ -653,6 +657,9 @@ class Executor:
         if not argv:
             raise ValueError("command 不能为空")
         base = argv[0]
+        prefix = self._prefixes.get(os.path.normcase(base))
+        if prefix:
+            return [*prefix, *argv[1:]]
         approved = self._executables.get(os.path.normcase(base))
         if approved is None:
             raise ValueError(
@@ -669,6 +676,8 @@ class Executor:
         """
         env = {key: value for key, value in os.environ.items()
                if key.upper() not in {"EXEC_TOKEN", "EXEC_TOKEN_FILE", "EXEC_CALLER_TOKENS"}}
+        if self._prefixes:
+            env = self._tools.environment(env)
         if self.windows_mode:
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             return {"env": env, "creationflags": flags}

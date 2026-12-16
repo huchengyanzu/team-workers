@@ -80,10 +80,12 @@ version_file.write_text(f"""VSVersionInfo(
 )
 """, encoding="utf-8")
 
+tools = runpy.run_path(str(BASE / "prepare_tools.py"))["prepare"]()
 cmd = [
     sys.executable, "-m", "PyInstaller", "--onefile", "--clean", "--noconfirm",
     "--name", "team-workers-device-win",
     "--version-file", str(version_file),
+    "--add-data", f"{tools};toolchain",
     "--add-data", f"{exec_server};.",
     "--add-data", f"{SRC / 'ui' / 'device.html'};ui",
     "--add-data", f"{SRC / 'ui' / 'theme.css'};ui",

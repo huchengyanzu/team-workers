@@ -553,6 +553,10 @@ def _target_command(args, device, command):
         raise RemoteError("请提供目标设备本地脚本的绝对路径", kind="rejected")
     suffix = path.suffix.lower()
     engines = cli.get("shells") or []
+    if suffix in (".js", ".mjs", ".cjs") and shell in (None, "auto"):
+        if "node" in cli.get("enabled", []):
+            return ["node", *command]
+        raise RemoteError("目标设备没有已启用的内置 Node.js", kind="unavailable")
     if suffix == ".py" and shell in (None, "auto"):
         python = cli.get("python")
         if python in ("python3", "python", "py"):
@@ -573,7 +577,7 @@ def _target_command(args, device, command):
         if suffix != ".ps1":
             raise RemoteError("PowerShell 脚本必须使用 .ps1", kind="rejected")
         return [shell, "-NoProfile", "-NonInteractive", "-File", *command]
-    if suffix in (".ps1", ".py") or (suffix in (".bash", ".zsh") and suffix != "." + shell):
+    if suffix in (".ps1", ".py", ".js", ".mjs", ".cjs") or (suffix in (".bash", ".zsh") and suffix != "." + shell):
         raise RemoteError("脚本类型与指定解释器不匹配", kind="rejected")
     return [shell, "--", *command]
 

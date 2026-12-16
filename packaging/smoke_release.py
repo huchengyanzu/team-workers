@@ -94,7 +94,7 @@ async def smoke(binary, archive, root, *, session_zero=False):
                 dict(
                     device_id=did,
                     key=key,
-                    allowlist=[python, shell],
+                    allowlist=[python, shell, "node", "npm", "npx", "pip"],
                     allowed_roots=[str(root)],
                     server_url="ws://127.0.0.1:%d" % ws_server.sockets[0].getsockname()[1],
                     recipes={
@@ -110,6 +110,15 @@ async def smoke(binary, archive, root, *, session_zero=False):
         cfg.chmod(0o600)
         client_env = env.copy()
         client_env.pop("REMOTE_TOKEN")
+        client_env["PATH"] = ""
+        check = await asyncio.create_subprocess_exec(
+            str(binary), "--runtime-check", cwd=root, env=client_env, stdout=asyncio.subprocess.PIPE
+        )
+        output, _ = await asyncio.wait_for(check.communicate(), 180)
+        if check.returncode:
+            raise RuntimeError("Offline runtime check failed")
+        versions = json.loads(output)
+        print("PASS offline runtime check", versions, flush=True)
         client = await asyncio.create_subprocess_exec(
             str(binary), "--config", str(cfg), *options, "--once", cwd=root, env=client_env
         )
@@ -148,6 +157,18 @@ async def smoke(binary, archive, root, *, session_zero=False):
             capabilities = (await command("context", did))["cli"]
             if capabilities["preferred"] != shell or capabilities["python"] != python:
                 raise RuntimeError(f"Unexpected CLI capabilities: {capabilities}")
+            if capabilities.get("enabled") != sorted([python, "node", "npm", "npx", "pip"]):
+                raise RuntimeError(f"Unexpected enabled runtimes: {capabilities}")
+            for app in ("node", "npm", "npx", "pip"):
+                output = await command("exec", did, "--", app, "--version")
+                if not output["stdout"].strip().startswith(versions[app]):
+                    raise RuntimeError(f"Unexpected {app}: {output}")
+            js = root / "test node.mjs"
+            js.write_text("console.log(process.argv[2]);")
+            script_result = await command("exec", "--script", did, "--", str(js), "JS & spaces")
+            if script_result["stdout"].strip() != "JS & spaces":
+                raise RuntimeError(f"Node script failed: {script_result}")
+            print("PASS bundled CLI via Hub with empty PATH")
             literal = "spaces & $HOME ; *"
             echo = await command("exec", "--shell", "auto", did, "--", str(script), literal)
             if echo["stdout"].strip() != literal:

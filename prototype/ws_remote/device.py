@@ -44,6 +44,7 @@ if str(PROTOTYPE_DIR) not in sys.path:
 from exec_server import (Executor, McpServer, check_parent_directories, private_directory, private_path,
                          user_data_dir, windows_trusted_path, write_private_text)  # noqa: E402
 from device_health import sampler
+import toolchain
 from windesk_protocol import TOOL
 from windesk import WinDesk
 from desktop_session import DesktopBroker, run_assistant
@@ -70,6 +71,9 @@ def collect_info(desk=None) -> dict:
         info["windesk"] = desk.info(info["execution"])
     info["cpu_count"] = os.cpu_count()
     health, info["dependencies"] = sampler.snapshot()
+    if versions := toolchain.versions():
+        info["bundled"] = versions
+        info["dependencies"] = {**info["dependencies"], "Python": True, "Node.js": True}
     info["health"] = health
     if "disk_free_bytes" in health:
         info["disk_free_gb"] = round(health["disk_free_bytes"] / 1024**3, 1)
@@ -87,7 +91,7 @@ def heartbeat_info(cfg, desk=None, executor=None):
 
 
 def build_server(allowlist: list[str] | None, desk=None):
-    executor = Executor(allowlist=allowlist)
+    executor = Executor(allowlist=allowlist, toolchain=toolchain.bundled_tools())
     return McpServer(executor, windesk=(TOOL, desk.request) if desk and desk.installed else None)
 
 
@@ -433,7 +437,14 @@ def main() -> None:
                     help="配置页就绪后用系统默认浏览器自动打开本地配置页（默认开启）")
     ap.add_argument("--no-browser", action="store_true",
                     help="不自动打开浏览器（开机自启/后台运行时用）")
+    ap.add_argument("--runtime-check", action="store_true", help="离线检查内置 Python、venv、pip、Node.js、npm 和 npx")
     args = ap.parse_args()
+    if args.runtime_check:
+        tools = toolchain.bundled_tools()
+        if tools is None:
+            ap.error("源码运行时不含内置工具，请使用设备端发行包")
+        print(json.dumps(tools.check()))
+        return
     if args.desktop_version:
         helper = WinDesk()
         if not helper.installed:

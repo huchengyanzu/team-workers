@@ -16,11 +16,13 @@ esac
 
 echo "=== 打包设备端: $NAME (平台 $PLAT) ==="
 mkdir -p "$OUT"
+TOOLS="$(python3 "$ROOT/packaging/prepare_tools.py")"
 cd "$SRC"
 
 # 单文件 + 内置执行内核/配置页；--add-data 源:目标（mac/linux 用 :）
 python3 -m PyInstaller --onefile --clean --noconfirm \
   --name "$NAME" \
+  --add-data "$TOOLS:toolchain" \
   --add-data "$SRC/../exec_server.py:." \
   --add-data "$SRC/ui/device.html:ui" \
   --add-data "$SRC/ui/theme.css:ui" \

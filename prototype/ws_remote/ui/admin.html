@@ -843,8 +843,10 @@
           field('可用磁盘 / 总量', info.health ? gb(h.disk_free_bytes) + ' / ' + gb(h.disk_total_bytes)
             : Number.isFinite(info.disk_free_gb) ? info.disk_free_gb + ' GiB / —' : '—'),
           field('接收速率', rate(h.rx_bytes_sec)), field('发送速率', rate(h.tx_bytes_sec)),
-          field('PATH 中可用', tools.join('、') || '—'),
-          field('PATH 中未找到', missing.join('、') || '—')
+          field('内置脚本环境', info.bundled ? 'Python ' + info.bundled.python + ' / Node.js ' + info.bundled.node : '未上报'),
+          field('已启用的内置命令', ((info.cli || {}).enabled || []).join('、') || '—'),
+          field('本机可用', tools.join('、') || '—'),
+          field('本机未找到', missing.join('、') || '—')
         ])
       ];
       if (warning) details.push(el('div', { cls: 'notice notice-warning', text: '客户端低于 Hub 版本。请在下载中心核对该平台的可用安装包。' }));
@@ -1081,15 +1083,15 @@
     var DOWNLOADS = [
       { platform: 'mac', glyph: 'M', label: 'macOS', name: '设备端 · macOS App',
         file: 'team-workers-device.app.zip',
-        desc: '图形化安装包，双击安装后在 App 内填入设备 ID 与私钥即可连接。',
+        desc: 'Apple Silicon，内置 Python、pip、venv、Node.js、npm 和 npx。',
         path: '/downloads/team-workers-device.app.zip' },
       { platform: 'mac', glyph: 'M', label: 'macOS', name: '设备端 · macOS 命令行',
         file: 'team-workers-device-mac',
-        desc: 'Apple Silicon 单文件二进制，适合服务器或无图形界面环境，命令行启动。',
+        desc: 'Apple Silicon 单文件，包含与 App 相同的 Python 和 Node.js 环境。',
         path: '/downloads/team-workers-device-mac' },
       { platform: 'win', glyph: 'W', label: 'Windows', name: '设备端 · Windows',
         file: 'team-workers-device-win.exe',
-        desc: 'Windows 可执行程序，下载后按提示配置设备 ID 与私钥。',
+        desc: 'Windows x64，内置 Python、pip、venv、Node.js、npm、npx 和 .NET 10 桌面助手。',
         path: '/downloads/team-workers-device-win.exe' },
       { platform: 'win', glyph: 'W', label: 'Windows', name: 'Windows 配置脚本',
         file: 'windows-setup.ps1',
@@ -1105,11 +1107,11 @@
         path: '/downloads/windows-assist.ps1' },
       { platform: 'linux', glyph: 'L', label: 'Linux 命令行', name: '设备端 · Linux 命令行',
         file: 'team-workers-device-linux',
-        desc: '仅提供命令行版本，无图形界面；适合服务器 / 容器 / 无桌面环境，赋予执行权限后运行。',
+        desc: 'x86_64（glibc），内置 Python、pip、venv、Node.js、npm 和 npx，赋予执行权限后运行。',
         path: '/downloads/team-workers-device-linux' },
       { platform: 'linux', glyph: 'L', label: 'Linux 图形界面', name: '设备端 · Linux 图形界面',
         file: 'team-workers-device-linux-desktop.zip',
-        desc: '适用于 Ubuntu 等带桌面的发行版：含应用菜单启动器与图标，启动后自动打开本地配置页。',
+        desc: 'x86_64（glibc），含同款 Python 和 Node.js 环境、应用菜单启动器与图标。',
         path: '/downloads/team-workers-device-linux-desktop.zip' }
     ];
     var SKILL_DOWNLOAD = {
@@ -1122,7 +1124,7 @@
     var NAS_DOWNLOAD = {
       glyph: 'D', label: 'Docker · NAS', name: '设备端 · NAS 容器（Docker）',
       file: 'Dockerfile + compose（自建）',
-      desc: '群晖 / 飞牛等只能跑 Docker 的 NAS：按文档在设备上本地构建镜像，以特权容器纳管整机。需先在「设备管理」新建设备拿到 ID 与私钥。支持 x86_64 / arm64。',
+      desc: '群晖 / 飞牛等只能跑 Docker 的 NAS：按文档在设备上本地构建镜像，以特权容器纳管整机。需先在「设备管理」新建设备拿到 ID 与私钥。支持 x86_64 / arm64，镜像包含 Python 和 Node.js 工具。',
       doc: 'https://github.com/huchengyanzu/team-workers/blob/main/packaging/docker/README.md'
     };
     var PLATFORM_LABEL = { mac: 'macOS', win: 'Windows', linux: 'Linux' };
@@ -1130,9 +1132,11 @@
     // UA 检测：仅在识别到明确平台时给出推荐，识别不出则不打扰
     function detectPlatform() {
       var s = (String(navigator.userAgent || '') + ' ' + String(navigator.platform || '')).toLowerCase();
-      if (/macintosh|mac os x|macintel|macppc|mac68k/.test(s)) return 'mac';
+      if (/android|iphone|ipad|ipod|cros|windows phone/.test(s)) return '';
+      if (/macintosh|mac os x|macintel/.test(s)) return navigator.maxTouchPoints > 1 ? '' : 'mac';
+      if (/arm64|aarch64|armv\d|i[3-6]86/.test(s)) return '';
       if (/windows|win32|win64|wow64/.test(s)) return 'win';
-      if (/linux|x11|android/.test(s)) return 'linux';
+      if (/linux/.test(s)) return 'linux';
       return '';
     }
 
@@ -1145,7 +1149,7 @@
         ])
       ]);
       var foot = el('div', { cls: 'dl-foot' }, [
-        recommended ? badge('推荐（检测到你的系统）', 'badge-brand') : badge(item.label, 'badge-plain'),
+        recommended ? badge('推荐 · 请核对架构', 'badge-brand') : badge(item.label, 'badge-plain'),
         el('a', {
           cls: 'btn btn-sm ' + (recommended ? 'btn-primary' : 'btn-ghost'),
           title: '下载 ' + item.file,

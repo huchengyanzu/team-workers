@@ -100,7 +100,8 @@ docker compose -f packaging/docker/docker-compose.yml down
 
 ## 双架构说明
 
-- `python:3.11-slim` 官方镜像含 amd64 / arm64 manifest，`docker build` 在本机自动匹配架构，无需额外参数。
+- `python:3.13-slim-bookworm` 和 `node:24-bookworm-slim` 官方镜像含 amd64 / arm64 manifest，`docker build` 在本机自动匹配架构，无需额外参数。
+- 镜像内置 Python、pip、venv、Node.js、npm、npx，构建时运行自检。工具位于容器内，宿主环境与原有命令白名单不变。
 - arm64 NAS 首次构建可能较慢。请同步仓库根目录的 `requirements.txt`，镜像会安装 `websockets` 和 `psutil`。
 - 资源采样反映容器进程可见的系统与文件系统，PATH 检查也在容器内进行，可能与宿主机显示不同。
 - 【待确认 / Should 暂不做】若要加速首次上线，可预构建镜像 tar 离线分发（`docker load < image.tar`），与"无镜像仓库、用户自建"不冲突；当前按规格未纳入。

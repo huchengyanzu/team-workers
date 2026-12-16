@@ -215,6 +215,7 @@
     function $(id) { return document.getElementById(id); }
     // 常用命令按平台区分：Windows 上 POSIX 命令（ls/cat/...）不是独立 exe，
     // 选它们会导致 exec 全部 FileNotFoundError。默认先给 POSIX，loadInfo 识别到 Windows 后切换。
+    var BUNDLED = ['python', 'python3', 'pip', 'pip3', 'node', 'npm', 'npx'];
     var COMMON_POSIX = ['echo', 'pwd', 'ls', 'whoami', 'cat', 'sleep', 'hostname', 'date', 'uptime', 'uname'];
     var COMMON_WIN = ['cmd', 'powershell', 'whoami', 'hostname', 'ipconfig', 'tasklist', 'taskkill', 'where', 'python', 'pip', 'git', 'node'];
     var COMMON = COMMON_POSIX.slice();
@@ -390,15 +391,16 @@
           }
         }
         box.appendChild(kv('平台 / 架构', (d.platform || '—') + ' / ' + (d.arch || '—')));
-        box.appendChild(kv('内置 Python', d.python));
+        box.appendChild(kv('客户端 Python', d.python));
+        if (d.bundled) box.appendChild(kv('脚本环境', 'Python ' + d.bundled.python + ' · pip · venv / Node.js ' + d.bundled.node + ' · npm · npx'));
         box.appendChild(kv('CPU 逻辑核心', d.cpu_count));
         if (execution.session_id != null) {
           var level = execution.elevated === true ? '管理员' : execution.elevated === false ? '普通用户' : '未知';
           box.appendChild(kv('会话', (execution.interactive ? '桌面 ' : '非交互 ') + execution.session_id));
           box.appendChild(kv('运行权限', level));
         }
-        box.appendChild(kv('PATH 中可用', Object.keys(deps).filter(function (k) { return deps[k] === true; }).join('、') || '—'));
-        box.appendChild(kv('PATH 中未找到', Object.keys(deps).filter(function (k) { return deps[k] === false; }).join('、') || '—'));
+        box.appendChild(kv('本机可用', Object.keys(deps).filter(function (k) { return deps[k] === true; }).join('、') || '—'));
+        box.appendChild(kv('本机未找到', Object.keys(deps).filter(function (k) { return deps[k] === false; }).join('、') || '—'));
         // 周期刷新只更新状态，不重置正在编辑的表单。
         if (platformDetected) return;
         platformDetected = true;
@@ -413,6 +415,7 @@
         // Windows 平台切到 Windows 常用命令集并刷新勾选区，避免全选写入一堆跑不了的 POSIX 命令
         var isWin = inferred.indexOf('win') === 0;
         COMMON = isWin ? COMMON_WIN.slice() : COMMON_POSIX.slice();
+        if (d.bundled) COMMON = Array.from(new Set(COMMON.concat(BUNDLED)));
         if (typeof renderCommon === 'function') renderCommon();
       } catch (e) { $('sample-status').textContent = '无法刷新资源数据'; }
       finally { infoPending = false; }
@@ -439,6 +442,7 @@
         setRootsMode(rootsMode, false);
         renderRoots();
         allowlist = Array.isArray(d.allowlist) ? d.allowlist.slice() : [];
+        if (d.new_install_with_tools) allowlist = BUNDLED.slice();
         renderCommon(); renderChips();
       } catch (e) { renderCommon(); renderChips(); }
     }

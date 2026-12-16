@@ -47,7 +47,7 @@ python3 scripts/remote.py register-confirm user@example.com <6位验证码> 'Str
 
 ## 跨平台命令
 
-普通命令使用 `exec` 或 `start` 直接传参数。0.6.0 起可用 `context` 查看设备实际启用的解释器。运行目标机现有脚本时，在设备 ID 前指定 `--script` 按扩展名选择，或用 `--shell` 指定解释器。跨系统传递包含空格、引号和空串的参数可用 `--argv-json`。详见 [跨平台脚本](README.md#跨平台脚本)。
+普通命令使用 `exec` 或 `start` 直接传参数。0.6.0 起可用 `context` 查看设备实际启用的解释器。发行包自带 Python、pip、venv、Node.js、npm 和 npx。请按 cli.enabled 选择内置命令，无需先安装系统运行时。运行目标机现有脚本时，在设备 ID 前指定 `--script` 按扩展名选择，或用 `--shell` 指定解释器。跨系统传递包含空格、引号和空串的参数可用 `--argv-json`。详见 [跨平台脚本](README.md#跨平台脚本)。
 
 ## 命令清单
 

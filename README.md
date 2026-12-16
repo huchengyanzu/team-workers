@@ -2,7 +2,7 @@
 
 [English](README_EN.md) · 简体中文
 
-0.6.0 的 Windows x64 程序内置自包含的 .NET 10 桌面助手。三端 CLI 可查询已启用的解释器，按目标系统和脚本扩展名选择运行方式，同步和后台任务共用参数处理。参见[跨平台脚本](skill/device-remote/README.md#跨平台脚本)。
+0.6.0 的 Windows x64 程序内置自包含的 .NET 10 桌面助手。Windows x64、macOS Apple Silicon 和 Linux x86_64（glibc）的发行包均包含[离线脚本环境](packaging/README.md#内置脚本环境)，提供 Python、pip、venv、Node.js、npm 和 npx。三端 CLI 可查询已启用的解释器，按目标系统和脚本扩展名选择运行方式，同步和后台任务共用参数处理。参见[跨平台脚本](skill/device-remote/README.md#跨平台脚本)。
 
 0.5.1 新增[登录待命和桌面状态](skill/device-remote/WINDESK.md)及[离屏图形回归](skill/device-remote/WORK.md#离屏图形回归)。已登记的应用测试可以在无人操作时比较渲染结果。查看真实桌面上的测试窗口仍需本机选择。
 
