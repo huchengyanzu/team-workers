@@ -46,7 +46,11 @@ func createIdentity(_ file: String) -> (sec_identity_t, Data) {
 final class Trial {
     let queue = DispatchQueue(label: "team-workers.transport-benchmark")
     let loopback = NWEndpoint.Host.ipv4(.loopback)
-    let input: Data
+    let input: Data?
+    let source: FileHandle?
+    let destination: FileHandle?
+    let size: Int
+    var received = 0
     let chunk: Int
     let identity: (sec_identity_t, Data)?
     var listener: NWListener!
@@ -61,9 +65,25 @@ final class Trial {
     var cpuStart = 0.0
 
     init(_ args: [String]) {
-        input = try! Data(contentsOf: URL(fileURLWithPath: args[2]))
+        let url = URL(fileURLWithPath: args[2])
+        if args[1].hasSuffix("-file") {
+            input = nil
+            source = try! FileHandle(forReadingFrom: url)
+            size = Int(try! source!.seekToEnd())
+            try! source!.seek(toOffset: 0)
+            // Exclusive creation in the per-trial working directory.
+            let fd = open("received", O_RDWR | O_CREAT | O_EXCL, 0o600)
+            guard fd >= 0 else { fail("cannot create destination") }
+            destination = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        } else {
+            let data = try! Data(contentsOf: url)
+            input = data
+            size = data.count
+            source = nil
+            destination = nil
+        }
         chunk = Int(args[4])!
-        identity = args[1] == "quic" ? createIdentity(args[3]) : nil
+        identity = args[1].hasPrefix("quic") ? createIdentity(args[3]) : nil
     }
 
     func parameters(server: Bool) -> NWParameters {
@@ -135,11 +155,19 @@ final class Trial {
     }
 
     func send(_ offset: Int) {
-        let end = min(offset + chunk, input.count)
-        sender.send(content: input.subdata(in: offset..<end), contentContext: .defaultStream,
-                    isComplete: end == input.count, completion: .contentProcessed { error in
+        let end = min(offset + chunk, size)
+        let block: Data
+        if let file = source {
+            guard let data = try? file.read(upToCount: end - offset), data.count == end - offset
+            else { fail("source truncated") }
+            block = data
+        } else {
+            block = input!.subdata(in: offset..<end)
+        }
+        sender.send(content: block, contentContext: .defaultStream,
+                    isComplete: end == size, completion: .contentProcessed { error in
             if let error { fail("send: \(error)") }
-            if end < self.input.count { self.send(end) }
+            if end < self.size { self.send(end) }
         })
     }
 
@@ -149,21 +177,37 @@ final class Trial {
             if let data, !data.isEmpty {
                 if let stream = self.stream, stream !== connection { fail("multiple data streams") }
                 self.stream = connection
-                self.output.append(data)
+                if let file = self.destination {
+                    do { try file.write(contentsOf: data) } catch { fail("destination write failed") }
+                } else {
+                    self.output.append(data)
+                }
+                self.received += data.count
             }
-            if self.output.count == self.input.count { self.finish() }
-            if complete || self.output.count > self.input.count { fail("incorrect payload size") }
+            if self.received == self.size { self.finish() }
+            if complete || self.received > self.size { fail("incorrect payload size") }
             self.receive(connection)
         }
     }
 
     func finish() -> Never {
+        try! destination?.synchronize()
         let end = now()
         let consumed = cpu() - cpuStart
-        let hash = SHA256.hash(data: output)
+        let hash: SHA256.Digest
+        if let file = destination {
+            try! file.seek(toOffset: 0)
+            var digest = SHA256()
+            while let block = try! file.read(upToCount: chunk), !block.isEmpty {
+                digest.update(data: block)
+            }
+            hash = digest.finalize()
+        } else {
+            hash = SHA256.hash(data: output)
+        }
         let hashed = now()
         let metrics: [String: Any] = [
-            "bytes": output.count, "sha256": hash.map { String(format: "%02x", $0) }.joined(),
+            "bytes": received, "sha256": hash.map { String(format: "%02x", $0) }.joined(),
             "handshake_ms": ready - started, "transfer_ms": end - ready,
             "cpu_ms": consumed, "sha256_ms": hashed - end
         ]

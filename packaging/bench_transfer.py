@@ -38,10 +38,28 @@ class TransferBenchmark(unittest.IsolatedAsyncioTestCase):
         used = time.process_time() - cpu
         self.assertEqual(result["state"], "completed", result)
         self.assertTrue(result["verified"])
+
+        def digest(path):
+            with path.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").digest()
+
+        def hashes(p):
+            root = self.root / p
+            return {
+                str(q.relative_to(root)): digest(q)
+                for q in (root.rglob("*") if root.is_dir() else [root])
+                if q.is_file()
+            }
+
+        expected = hashes(source)
+        self.assertEqual(expected, hashes(dest))
+        checksum = {"sha256": expected["."].hex()} if "." in expected else {}
+
         print(
             json.dumps(
                 dict(
                     case=name,
+                    **checksum,
                     seconds=round(duration, 4),
                     cpu_s=round(used, 4),
                     **{
@@ -61,20 +79,6 @@ class TransferBenchmark(unittest.IsolatedAsyncioTestCase):
             ),
             flush=True,
         )
-
-        def digest(path):
-            with path.open("rb") as stream:
-                return hashlib.file_digest(stream, "sha256").digest()
-
-        def hashes(p):
-            root = self.root / p
-            return {
-                str(q.relative_to(root)): digest(q)
-                for q in (root.rglob("*") if root.is_dir() else [root])
-                if q.is_file()
-            }
-
-        self.assertEqual(hashes(source), hashes(dest))
 
     async def test_benchmark(self):
         asyncio.get_running_loop().set_debug(False)

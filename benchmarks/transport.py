@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 PEER = HERE.parent / "prototype" / "ws_remote" / "peer_transport.py"
 CHUNK = 256 * 1024
 MIB = 1024 * 1024
+NATIVE = ("tcp", "quic", "tcp-file", "quic-file")
 
 
 def load_peer(path):
@@ -90,13 +91,22 @@ def measure(row, expected_size, expected_digest):
         row,
         mbps=expected_size * 8 / (1000 * row["transfer_ms"]),
         cpu_pct=100 * row["cpu_ms"] / row["transfer_ms"],
+        verified_ms=row["handshake_ms"] + row["transfer_ms"] + row["sha256_ms"],
     )
 
 
 def summarize(rows):
     return {
         key: round(statistics.median(row[key] for row in rows), 3)
-        for key in ("handshake_ms", "transfer_ms", "mbps", "cpu_ms", "cpu_pct", "sha256_ms")
+        for key in (
+            "handshake_ms",
+            "transfer_ms",
+            "mbps",
+            "cpu_ms",
+            "cpu_pct",
+            "sha256_ms",
+            "verified_ms",
+        )
     }
 
 
@@ -138,14 +148,22 @@ def native_runner(directory, payload):
     )
 
     def run(mode):
-        raw = subprocess.check_output([binary, mode, sample, identity, str(CHUNK)], timeout=60)
-        return json.loads(raw)
+        with tempfile.TemporaryDirectory(dir=directory) as work:
+            raw = subprocess.check_output(
+                [binary, mode, sample, identity, str(CHUNK)], cwd=work, timeout=60
+            )
+            row = json.loads(raw)
+            if mode.endswith("-file"):
+                with (Path(work) / "received").open("rb") as f:
+                    if hashlib.file_digest(f, "sha256").hexdigest() != row["sha256"]:
+                        raise ValueError("Unexpected file contents after native transfer")
+            return row
 
     return run
 
 
 async def benchmark(args):
-    payload = random.Random(710).randbytes(args.mib * MIB)
+    payload = random.Random(args.seed).randbytes(args.mib * MIB)
     digest = hashlib.sha256(payload).hexdigest()
     results = {}
     report = {
@@ -154,6 +172,7 @@ async def benchmark(args):
         "bytes": len(payload),
         "sha256": digest,
         "chunk_bytes": CHUNK,
+        "seed": args.seed,
         "rounds": args.rounds,
         "results": results,
     }
@@ -174,7 +193,7 @@ async def benchmark(args):
                 aiortc=version("aiortc"),
                 aioice=version("aioice"),
             )
-        if any(p in {"tcp", "quic"} for p in args.protocols):
+        if any(p in NATIVE for p in args.protocols):
             native = native_runner(Path(tmp), payload)
 
         async def sample(mode):
@@ -210,20 +229,23 @@ def main():
     parser.add_argument(
         "--baseline", type=Path, help="also run this trusted 0.7.1 peer_transport.py in each round"
     )
+    parser.add_argument(
+        "--seed", type=int, default=710, help="use 80 to match the bulk file benchmark"
+    )
     parser.add_argument("--mib", type=int, default=8)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument(
         "--protocols",
-        choices=["webrtc", "webrtc-1", "webrtc-2", "webrtc-4", "tcp", "quic"],
+        choices=["webrtc", "webrtc-1", "webrtc-2", "webrtc-4", *NATIVE],
         nargs="+",
         default=["webrtc", "tcp", "quic"],
     )
     args = parser.parse_args()
-    if not 1 <= args.mib <= 128 or not 1 <= args.rounds <= 50:
-        parser.error("Expect 1-128 MiB and 1-50 rounds")
+    if not 1 <= args.mib <= 256 or not 1 <= args.rounds <= 50:
+        parser.error("Expect 1-256 MiB and 1-50 rounds")
     if len(set(args.protocols)) != len(args.protocols):
         parser.error("Pass each protocol once")
-    if any(p in {"tcp", "quic"} for p in args.protocols) and sys.platform != "darwin":
+    if any(p in NATIVE for p in args.protocols) and sys.platform != "darwin":
         parser.error("Native benchmarks require macOS 15+. Use --protocols webrtc elsewhere.")
     print(json.dumps(asyncio.run(benchmark(args)), indent=2))
 
