@@ -21,6 +21,7 @@ class Distribution(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await ops.Operations.asyncSetUp(self)
         self.addAsyncCleanup(self.hub.workflows.close)
+        self.addAsyncCleanup(self.hub.file_jobs.close)
         self.did = self.hub.list_devices(1)[0]["device_id"]
 
     async def test_bundle(self):
@@ -49,6 +50,10 @@ class Distribution(unittest.IsolatedAsyncioTestCase):
                         "SYNC.md",
                         "WORK.md",
                         "scripts/remote.py",
+                        "TRANSFER.md",
+                        "scripts/transfer",
+                        "scripts/transfer.cmd",
+                        "scripts/transfer_cli.py",
                         "scripts/folder_sync.py",
                         "scripts/folder_transport.py",
                         "scripts/work.py",
@@ -58,9 +63,19 @@ class Distribution(unittest.IsolatedAsyncioTestCase):
                     ]
                 },
             )
+            launcher = archive.getinfo("device-remote/scripts/transfer")
+            self.assertTrue((launcher.external_attr >> 16) & 0o111)
             archive.extractall(self.root)
         extracted = self.root / "device-remote" / "scripts" / "remote.py"
+        # zipfile.extractall ignores POSIX mode bits, so exercise the standalone Python entry.
+        (self.root / "中文 sample").write_bytes(b"device transfer")
+        with patch.object(ops, "CLI", extracted.with_name("transfer")):
+            submitted = await self.cli("alpha:中文 sample", "beta:new file", "--route", "relay")
+            tid = submitted["transfers"][0]["id"]
         with patch.object(ops, "CLI", extracted):
+            receipt = await self.cli("transfer", "wait", tid, "--timeout", "20")
+            self.assertTrue(receipt["verified"])
+            self.assertEqual((self.root / "new file").read_bytes(), b"device transfer")
             inventory = await self.cli("work", "catalog")
             self.assertEqual(len(inventory), 2)
             run = await self.cli("work", "batch", "health", self.did, "--key", "check")
@@ -82,6 +97,7 @@ class Distribution(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((await get("/work.html")).status, 302)
         self.assertEqual((await get("/api/work")).status, 401)
+        self.assertEqual((await get("/api/transfers")).status, 401)
         auth = {"x-control-token": "local-demo-only"}
         self.assertIn(b"api/", (await get("/work.html", auth)).body)
         for path in ("/api/session", "/api/devices"):
@@ -95,6 +111,9 @@ class Distribution(unittest.IsolatedAsyncioTestCase):
                 {"ip": "127.0.0.1"},
             ),
         ):
+            denied = await api.route("POST", "/api/transfers", {}, {}, {}, {})
+            self.assertEqual(denied.status, 403)
+            self.assertEqual(json.loads((await get("/api/transfers")).body), {"transfers": []})
             body = dict(key="ui", steps=[dict(id="sample", device_id=self.did, recipe="health")])
             denied = await api.route("POST", "/api/work", {}, body, {}, {})
             self.assertEqual(denied.status, 403)

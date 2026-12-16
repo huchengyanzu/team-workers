@@ -3,7 +3,7 @@ name: device-remote
 description: >
   远程设备控制。当用户要求「遥控某台设备」「看看某台设备在不在线 / 查设备状态 / 列出设备」、
   「在某台机器上执行一条命令 / 下发指令 / 跑个命令看输出」、「查询已下发的长任务结果」、
-  「把设备上的文件安全取到本机」、「新增一台受控设备 / 重置设备私钥 / 禁用或删除设备」时使用。
+  「在已配对设备之间传文件、目录或批量分发」、「把设备上的文件安全取到本机」、「新增一台受控设备 / 重置设备私钥 / 禁用或删除设备」时使用。
   通过 WebSocket 远程控制服务端（hub）的 REST API 操作受控设备；
   所有控制端请求用 X-Control-Token 鉴权。涉及设备侧命令的风险分级与二次确认规则见正文。
 ---
@@ -14,6 +14,8 @@ description: >
 常规命令只依赖 Python 3 标准库。需要在 Windows 上验证图形界面时，先读 [WinDesk 窗口验证](WINDESK.md)。仅在本机已共享测试窗口后按需获取图像或操作具名按钮，截图解密需要控制端安装 cryptography。有已登记的离屏测试时，优先用 `work visual 应用名 设备ID --key 本次编号` 提交，见 [离屏图形回归](WORK.md#离屏图形回归)。0.5.1 的 `desktop_state` 只表示桌面状态。0.5.0 起的后台设备可用 `windesk status` 检查桌面助手。`waiting` 表示等待本机启动助手，`selecting` 表示等待本机选择，`sharing` 表示正在共享。不要将图形输入排队或自动重试。
 
 统一前缀：`python3 scripts/remote.py [--json] <子命令> ...`。`exec` / `pull` 的 `--json` 输出统一结构化回执；其它子命令保持原始 JSON。
+
+设备间传输直接用 `transfer company:D:/项目/ home:D:/项目/`，或在 Skill 目录执行 `python3 scripts/remote.py transfer company:D:/项目/ home:D:/项目/`。一次调用传入所有目标并返回每个目标的任务编号。无需先检查在线状态、逐块传输或反复查询。只有用户要求等待时才用 `transfer wait ID`。详情见[设备间传输](TRANSFER.md)。
 
 ## 配置 token
 
@@ -59,7 +61,8 @@ python3 scripts/remote.py register-confirm user@example.com <6位验证码> 'Str
 | `exec` | `exec [--expect-hostname HOST] <设备ID或名称> -- <命令> [参数...]` | `--` 后为设备命令；统一回执含 stdout/退出码/双耗时；超时返回 task_id；失败非零退出 |
 | `windesk` | `windesk status dev-xxxx` | 查看共享状态。截图和具名按钮操作见 [窗口验证](WINDESK.md) |
 | `context` | `context dev-xxxx` | 查看账号、权限、会话和当前支持的模式 |
-| `upload` / `download` | `upload dev-xxxx 远端文件 本地文件` | 大文件首选，下载参数顺序相同。支持进度、校验、断点续传 |
+| `transfer` | `transfer 源设备:路径 目标设备:路径 [更多目标...]` | 异步设备间传输，支持 `list`、`status`、`wait`、`pause`、`resume`、`retry` 和 `cancel`。 |
+| `upload` / `download` | `upload dev-xxxx 远端文件 本地文件` | 控制端与设备之间传文件，下载参数顺序相同。支持进度、校验、断点续传 |
 | `start` | `start --timeout 1800 dev-xxxx -- 命令 参数` | 后台任务，返回 job_id |
 | `job` / `cancel` | `job dev-xxxx job-xxxx --follow` | 读取增量输出。用 cancel 取消任务 |
 | `plan` | `plan plan.json` | 只生成多机清单和摘要，预览有效期 10 分钟 |

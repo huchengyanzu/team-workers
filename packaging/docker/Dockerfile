@@ -15,8 +15,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # 与三端的第三方依赖保持一致；锁定版本便于 amd64 / arm64 复现
-COPY requirements.txt /tmp/team-workers-requirements.txt
-RUN pip install --no-cache-dir -r /tmp/team-workers-requirements.txt
+COPY requirements.txt requirements-p2p.txt /tmp/
+RUN pip install --no-cache-dir -r /tmp/requirements.txt -r /tmp/requirements-p2p.txt
 
 RUN python -m pip --version && python -m venv /tmp/check-venv \
  && /tmp/check-venv/bin/python -m pip --version && rm -rf /tmp/check-venv \

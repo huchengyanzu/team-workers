@@ -22,6 +22,10 @@
 
 已有 Session 0 后台时，用同一账号登录普通桌面，在设备程序目录运行 `.\windows-setup.ps1 -DesktopAssistant` 可添加开始菜单快捷方式和当前用户的登录待命面板。追加 `-ManualOnly` 可取消面板自动启动。待命面板独立于原有后台，直到本机点击选择窗口才发起连接。也可运行 `.\windows-launch.ps1 -Mode assistant` 或 `.\team-workers-device-win.exe --desktop-assistant`。本机配置页的默认端口是 18770。使用其他端口时给脚本传 `-WebPort`，给设备程序传 `--web-port`。详情见 [窗口验证](../skill/device-remote/WINDESK.md)。
 
+## 设备间传输
+
+0.7.0 设备构建环境额外安装仓库根目录的 `requirements-p2p.txt`。Hub 仍然只使用原依赖。先部署 Hub，再更新参与新传输的两端和 Skill。旧版客户端继续使用原有上传下载命令。NAS 镜像的管理策略和授权目录仍然适用。参见[传输说明](../docs/transfers.md)。
+
 ## 内置脚本环境
 
 | 设备端 | 脚本运行时 | 随包工具 |
@@ -105,7 +109,7 @@ app 的 Dock 图标正常显示；如 Dock 被系统设为自动隐藏，把鼠�
 
 可选的 `windows-launch.ps1` 用于从本机切换会话，具体用法见 [Windows 权限与交互桌面](../skill/device-remote/README.md#windows-权限与交互桌面)。
 
-**自行重打**：在 Windows 上先 `python -m pip install pyinstaller -r ../requirements.txt`，
+**自行重打**：在 Windows 上先 `python -m pip install pyinstaller -r ../requirements.txt -r ../requirements-p2p.txt`，
 再 `python build_win.py`，产物覆盖 `dist/team-workers-device-win.exe`。
 
 ## skill 分发
@@ -116,11 +120,11 @@ app 的 Dock 图标正常显示；如 Dock 被系统设为自动隐藏，把鼠�
 
 ## 自己重新打包（可选）
 
-在打包环境的 `packaging/` 目录先执行 `python3 -m pip install pyinstaller -r ../requirements.txt`。Windows 请使用运行打包脚本的同一 Anaconda 环境。
+在打包环境的 `packaging/` 目录先执行 `python3 -m pip install pyinstaller -r ../requirements.txt -r ../requirements-p2p.txt`。Windows 请使用运行打包脚本的同一 Anaconda 环境。
 
 `build_device.sh` 是打包脚本，需在**对应平台本机**运行（PyInstaller 不能跨平台）：
 - Mac：`bash build_device.sh macos`
-- Linux：`bash build_device.sh linux`
+- Linux 在系统 Python 对应的虚拟环境运行 `bash build_device.sh linux`。精简系统需要安装 binutils、venv 和对应版本的 Python 共享库。Ubuntu 24.04 使用 `apt-get install --no-install-recommends binutils python3-venv libpython3.12`。
 - Windows：在 Windows 上运行 `packaging/build_win.py`（脚本已补齐，见上）
 
 打包需要完整的 `../prototype/ws_remote/`（含 `ui/`、`tw_version.py`、`device_health.py`、`recipes.py` 等）以及 `../prototype/exec_server.py`。
@@ -129,4 +133,4 @@ app 的 Dock 图标正常显示；如 Dock 被系统设为自动隐藏，把鼠�
 
 `python3 packaging/build_hub.py` 按清单生成 `packaging/dist/team-workers-hub.zip`，只含服务端模块、管理台、依赖清单和 Windows 辅助脚本。设备端二进制与 Skill 分别构建，不会将本地数据、配置及旧版二进制带入 Hub 包。可以用 `--output` 指定独立的发行目录。
 
-本机运行 `python3 packaging/smoke_release.py <设备程序路径> <Skill压缩包路径>` 可用临时 Hub 验证客户端版本、异步提交、脚本摘要、重复请求、输出和事件。详见[验收记录](../docs/development-plan.md)。
+本机运行 `python3 packaging/smoke_release.py <设备程序路径> <Skill压缩包路径>` 可用临时 Hub 验证客户端版本、异步提交、脚本摘要、重复请求、输出和事件。脚本还会启动第二个临时客户端，分别强制直连和中转，校验文件内容及 Hub 转发字节。Windows 后台会话加上 `--session-zero`。详见[传输复测方法](../docs/transfers.md#复测)。

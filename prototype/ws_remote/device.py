@@ -45,6 +45,7 @@ from exec_server import (Executor, McpServer, check_parent_directories, private_
                          user_data_dir, windows_trusted_path, write_private_text)  # noqa: E402
 from device_health import sampler
 import toolchain
+import transfer_device
 from windesk_protocol import TOOL
 from windesk import WinDesk
 from desktop_session import DesktopBroker, run_assistant
@@ -61,6 +62,7 @@ def collect_info(desk=None) -> dict:
     info = {
         "client_version": VERSION,
         "transfer_version": 1,
+        **transfer_device.capabilities(),
         "execution": execution_context(),
         "platform": platform.system(),
         "arch": platform.machine(),
@@ -326,12 +328,19 @@ async def run(state: DeviceState, once: bool = False) -> None:
                         if not work.cancelled() and work.exception() is not None:
                             print("[device] command interrupted:", type(work.exception()).__name__, flush=True)
 
+                    transfers = transfer_device.Endpoint(ws, files, policy)
                     hb = asyncio.create_task(heartbeat())
                     try:
                         async for raw in ws:
+                            if isinstance(raw, bytes):
+                                await transfers.receive(raw)
+                                continue
                             try:
                                 msg = json.loads(raw)
                             except json.JSONDecodeError:
+                                continue
+                            if isinstance(msg, dict) and msg.get("type") == "xfer":
+                                await transfers.receive(msg)
                                 continue
                             if not isinstance(msg, dict) or msg.get("type") != "command":
                                 continue
@@ -351,6 +360,7 @@ async def run(state: DeviceState, once: bool = False) -> None:
                         if desk:
                             desk.close()
                         hb.cancel()
+                        await transfers.close()
                         for work in active:
                             work.cancel()
                         await asyncio.gather(hb, *active, return_exceptions=True)

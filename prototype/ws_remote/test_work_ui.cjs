@@ -58,6 +58,12 @@ const mock = {
   vm.createContext(mock);
   await vm.runInContext(code,mock);
   assert.equal($('connection').hidden,true);
+  assert.equal($('filesPanel').hidden,true);
+  assert.equal(mock.drawFiles([{id:'tx-test',state:'running',source:{device_id:'alpha',path:'x'},target:{device_id:'beta',path:'y'},bytes:1024,total:2048,speed_bps:1024,route:'relay',updated:123}]),1);
+  const row=$('fileJobs').children[0];
+  assert.equal(row.children[2].value,50);
+  assert.match(row.children[3].textContent,/Hub 中转/);
+  assert.equal(row.children.at(-1).children.length,2);
   assert.equal($('devices').children.length,2);
   assert.equal($('devices').children[0].children[1].textContent,devices[0].display_name);
   $('selectAll').onclick();

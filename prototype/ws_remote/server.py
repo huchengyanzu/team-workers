@@ -51,6 +51,7 @@ from plans import Plans
 from tw_version import VERSION
 from windesk_protocol import valid as valid_windesk
 from workflows import Workflows
+from transfer_jobs import TransferJobs
 from security import (
     AuditLogger, CaptchaStore, LoginGuard, PasswordHasher, SessionStore, ResetCodeGuard,
 )
@@ -226,6 +227,7 @@ class Hub:
         self.audit = AuditLogger(db_path)
         self._init_db()
         self.workflows = Workflows(self)
+        self.file_jobs = TransferJobs(self)
 
     # ---------- 存储 ----------
     def _init_db(self) -> None:
@@ -488,13 +490,18 @@ class Hub:
             async for raw in ws:
                 if self.conns.get(device_id) is not conn:
                     break
+                if isinstance(raw, bytes):
+                    await self.file_jobs.receive(conn, raw)
+                    continue
                 try:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
                 if not isinstance(msg, dict):
                     continue
-                if msg.get("type") == "heartbeat":
+                if msg.get("type") == "xfer":
+                    await self.file_jobs.receive(conn, msg)
+                elif msg.get("type") == "heartbeat":
                     if isinstance(msg.get("info"), dict) and msg["info"]:
                         conn.info = msg["info"]
                     conn.last_seen = time.time()
@@ -907,6 +914,14 @@ class HttpApi:
                                    "via": via, "hub_version": VERSION})
         if method == "GET" and path == "/work.html":
             return self._static("work.html")
+        if path == "/api/transfers" or path.startswith("/api/transfers/"):
+            if method == "POST" and via == "session" and headers.get("x-work-request") != "1":
+                return json_resp(403, {"error": "missing work request header"})
+            status, result = self.hub.file_jobs.route(owner_id, method, path, body)
+            if method == "POST":
+                audit("transfer_job", target=result.get("id", "-"), target_owner_id=owner_id,
+                      result="ok" if status == 200 else "fail", detail=path[:100])
+            return json_resp(status, result)
         if path == "/api/work" or path.startswith("/api/work/"):
             if method == "POST" and via == "session" and headers.get("x-work-request") != "1":
                 return json_resp(403, {"error": "missing work request header"})
@@ -1338,9 +1353,11 @@ async def serve(args) -> None:
         print("管理员口令和控制令牌请通过安全渠道交付。", flush=True)
         async with http_server:
             hub.workflows.start()
+            hub.file_jobs.start()
             try:
                 await asyncio.Future()
             finally:
+                await hub.file_jobs.close()
                 await hub.workflows.close()
 
 

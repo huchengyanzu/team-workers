@@ -16,6 +16,7 @@ esac
 
 echo "=== 打包设备端: $NAME (平台 $PLAT) ==="
 mkdir -p "$OUT"
+python3 -c 'import aiortc, cryptography' || { echo "Install requirements-p2p.txt in the build environment"; exit 1; }
 TOOLS="$(python3 "$ROOT/packaging/prepare_tools.py")"
 cd "$SRC"
 
@@ -26,6 +27,7 @@ python3 -m PyInstaller --onefile --clean --noconfirm \
   --add-data "$SRC/../exec_server.py:." \
   --add-data "$SRC/ui/device.html:ui" \
   --add-data "$SRC/ui/theme.css:ui" \
+  --collect-all aiortc --collect-all aioice --collect-all av --collect-all pylibsrtp \
   --hidden-import websockets \
   --hidden-import exec_server \
   --hidden-import docker_policy \

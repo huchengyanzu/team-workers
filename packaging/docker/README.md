@@ -20,7 +20,7 @@
 ## 飞牛 fnOS 部署步骤（SSH + compose 主路径）
 
 1. 飞牛 NAS 打开 SSH（控制面板 → 终端/SSH），用 ssh 登录。
-2. 把**整个仓库目录**上传到飞牛，例如 `/vol1/docker/team-workers`。至少要确保仓库根的 `requirements.txt`、`prototype/`（含 `exec_server.py` 与 `ws_remote/`）和 `packaging/docker/`（本目录 4 个文件）都在，构建上下文以仓库根为准（见下方"构建上下文"）。
+2. 把**整个仓库目录**上传到飞牛，例如 `/vol1/docker/team-workers`。至少要确保仓库根的 `requirements.txt`、`requirements-p2p.txt`、`prototype/`（含 `exec_server.py` 与 `ws_remote/`）和 `packaging/docker/`（本目录 4 个文件）都在，构建上下文以仓库根为准（见下方"构建上下文"）。
 3. SSH 进入仓库根目录，编辑 `packaging/docker/docker-compose.yml`，把 `DEVICE_ID`、`DEVICE_KEY`（及必要时 `SERVER_URL`）改成真实值。
 4. 在**仓库根目录**执行构建与启动（用 `-f` 显式指定 compose 文件）：
    ```sh

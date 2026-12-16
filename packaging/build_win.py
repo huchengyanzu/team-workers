@@ -80,6 +80,7 @@ version_file.write_text(f"""VSVersionInfo(
 )
 """, encoding="utf-8")
 
+subprocess.run([sys.executable, "-c", "import aiortc, cryptography"], check=True)
 tools = runpy.run_path(str(BASE / "prepare_tools.py"))["prepare"]()
 cmd = [
     sys.executable, "-m", "PyInstaller", "--onefile", "--clean", "--noconfirm",
@@ -111,6 +112,10 @@ if sys.platform == "win32":
     cmd += ["--add-binary", f"{libssl};.", "--add-binary", f"{libcrypto};.",
             "--add-binary", f"{libffi};."]
 cmd += [
+    # The binary channel never converts video frames to NumPy arrays. Exclude
+    # Anaconda’s optional NumPy/MKL stack pulled in by the PyAV hook.
+    "--exclude-module", "numpy",
+    "--collect-all", "aiortc", "--collect-all", "aioice", "--collect-all", "av", "--collect-all", "pylibsrtp",
     "--hidden-import", "websockets",
     "--hidden-import", "exec_server",
     "--hidden-import", "docker_policy",

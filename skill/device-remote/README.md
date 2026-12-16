@@ -14,9 +14,13 @@ device-remote/
 ├── README.md           # 本文件（安装与使用）
 ├── WINDESK.md          # Windows 窗口验证
 ├── WORK.md             # 异步任务
+├── TRANSFER.md        # 设备间异步传输
 ├── SYNC.md             # 目录同步
 └── scripts/
     ├── remote.py       # 控制端 CLI
+    ├── transfer        # macOS / Linux 单行入口
+    ├── transfer.cmd    # Windows 单行入口
+    ├── transfer_cli.py # 设备间传输
     ├── work.py         # 异步工作流
     ├── windesk_client.py  # Windows 窗口验证
     ├── folder_sync.py  # 目录同步
@@ -94,6 +98,10 @@ python3 scripts/remote.py register-confirm user@example.com 123456 'Str0ng!Pass2
 - **设备端单文件程序**：官方下载包已内置 OpenSSL 3.5.5（Windows 随包带 `libssl-3-x64.dll` / `libcrypto-3-x64.dll`），**无需另装，也不要删除随包 DLL**。不要自行用系统 Python 重打包：系统 Python 3.13.12 + OpenSSL 3.0.18（`libssl-3.dll`）在本链路会随机握手失败。
 - **典型症状**：`ConnectionResetError [WinError 64/10054]`、`ssl.SSLError`、`Tunnel connection failed: 502`、设备一直 offline。先确认 OpenSSL 版本，再确认网络出口/代理放行 `hub.example.com:443`；代理拦截该域名时任何版本都连不上。
 - **不要降级到 OpenSSL 3.0.x**：那正是会失败的栈；应升到 3.5.x 或直接使用官方包。
+
+## 设备间传输
+
+Hub 和参与设备均升级至 0.7.0 后，将 Skill 的 `scripts` 目录加入 PATH，使用 `transfer company:D:/项目/ home:D:/项目/` 直接提交。也可运行 `python3 scripts/remote.py transfer company:D:/项目/ home:D:/项目/`。提交后可以关闭控制端。参见[设备间传输](TRANSFER.md)。
 
 ## 跨平台脚本
 

@@ -2,6 +2,8 @@
 
 English · [简体中文](README.md)
 
+Version 0.7.0 adds device-to-device file jobs. Run `transfer company:D:/project/ home:D:/project/` after installing the CLI. Both paths refer to registered devices. The CLI returns a job ID and can exit immediately. The devices try a direct connection and fall back to an encrypted Hub relay. Open the task center to track progress, pause, resume or cancel. Both devices and the Hub need the new protocol. Existing upload and download commands remain available.
+
 Version 0.6.0 bundles a self-contained .NET 10 desktop helper for Windows x64. Run `context` to inspect available interpreters. Both `exec` and `start` accept `--script` for script files on the device, `--shell` to select an interpreter, and `--argv-json` for literal argument arrays. See the [CLI guide](skill/device-remote/README.md#跨平台脚本).
 
 Version 0.5.1 adds a visible Windows standby panel at sign-in and desktop lock status. Use `windows-setup.ps1 -DesktopAssistant` locally to enable the panel, or add `-ManualOnly` to disable automatic launch. Registered offscreen rendering tests can run unattended through `work visual`. Sharing a real application window still requires local consent.

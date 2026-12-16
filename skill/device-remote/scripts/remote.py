@@ -16,6 +16,7 @@ config.local.json 形如 {"server":"https://hub.example.com","token":"<token>"}�
 
 用法示例：
     python3 remote.py list
+    python3 remote.py transfer company:D:/项目/ home:D:/项目/
     python3 remote.py exec --expect-hostname HOST dev-xxxx -- cmd /c ver
     python3 remote.py --json exec dev-xxxx -- echo hi
     python3 remote.py pull dev-xxxx 'C:\\Users\\demo\\Desktop\\demo.txt'
@@ -1473,6 +1474,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="输出统一 JSON 回执（也可放在子命令前）")
 
+    _load_sibling("transfer_cli").register(sub)
     _load_sibling("work").register(sub)
     _load_sibling("windesk_client").register(sub)
     _load_sibling("folder_sync").register(sub)
@@ -1552,7 +1554,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_local_config() -> Dict[str, str]:
+def _load_local_config() -> Dict[str, Any]:
     """读取脚本同目录的 config.local.json（可选）。
 
     用于 myclaw 等"每次 exec 都是独立子进程、export 不持久"的场景：
@@ -1567,6 +1569,7 @@ def _load_local_config() -> Dict[str, str]:
         if isinstance(data, dict):
             return {
                 "server": str(data.get("server", "")).strip(),
+                "transfer_aliases": data.get("transfer_aliases", {}),
                 "token": str(data.get("token", "")).strip(),
             }
     except Exception:
@@ -1578,6 +1581,8 @@ def resolve_config(args: argparse.Namespace) -> None:
     """配置优先级：命令行参数 > 环境变量 > config.local.json > 默认。"""
     import os
     local = _load_local_config()
+    if getattr(args, "cmd", "") == "transfer":
+        args.transfer_aliases = local.get("transfer_aliases", {})
     args.base = (args.base or os.environ.get("REMOTE_SERVER")
                  or local.get("server") or DEFAULT_BASE)
     if not args.base:
@@ -1606,6 +1611,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             cmd_register_confirm(args)
         elif args.cmd in ("plan", "decide", "report"):
             cmd_plan(args)
+        elif args.cmd == "transfer":
+            _load_sibling("transfer_cli").run(args, argparse.Namespace(
+                request_json=request_json, _http_error=_http_error, RemoteError=RemoteError,
+                dump_json=dump_json))
         elif args.cmd == "work":
             _load_sibling("work").run(args, argparse.Namespace(
                 request_json=request_json, RemoteError=RemoteError, cmd_transfer=cmd_transfer,

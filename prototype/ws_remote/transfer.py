@@ -70,7 +70,7 @@ def check_name(name):
         raise ValueError(f"unsupported path component: {name!r}")
 
 
-def _project_root(files, path):
+def _project_root(files, path, *, allow_file=False):
     if not isinstance(path, str) or not path:
         raise ValueError("missing project directory")
     raw = Path(path).expanduser()
@@ -94,7 +94,8 @@ def _project_root(files, path):
         raise ValueError(error or "invalid project directory")
     for part in (raw, *raw.parents):
         try:
-            if _kind(part.lstat()) != "dir":
+            kind = _kind(part.lstat())
+            if kind != "dir" and not (allow_file and part == raw and kind == "file"):
                 raise ValueError(f"expected an unlinked project directory: {part}")
         except FileNotFoundError:
             pass

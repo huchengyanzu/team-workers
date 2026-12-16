@@ -1,0 +1,3 @@
+# Device WebRTC transport and relay encryption.
+aiortc==1.17.2
+cryptography==51.0.1

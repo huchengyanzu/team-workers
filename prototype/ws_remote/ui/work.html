@@ -23,6 +23,12 @@
     h3{font-size:14px}
     small,.caption{font-size:12px;color:var(--c-text-2)}
     .intro{margin-bottom:20px}
+    .file-job{padding:14px 20px;overflow-wrap:anywhere}
+    .file-job+.file-job{border-top:1px solid var(--c-border)}
+    .file-job progress{width:100%;height:8px;accent-color:var(--c-brand)}
+    .file-job .row-between{gap:10px;flex-wrap:wrap}
+    .file-job small{display:block;margin:6px 0}
+    .file-job summary{cursor:pointer;font-size:12px;color:var(--c-text-2)}
     .board{display:grid;grid-template-columns:minmax(310px,360px) minmax(0,1fr);gap:20px;align-items:start}
     .stack{display:grid;gap:18px;min-width:0;grid-template-columns:minmax(0,1fr)}
     .card-head,.card-body{padding:16px 20px}
@@ -117,6 +123,11 @@
       </form>
     </section>
     <div class="stack">
+      <section class="card" id="filesPanel" hidden>
+        <div class="card-head"><h2>文件传输</h2><small id="fileTotals"></small></div>
+        <div class="scroll" id="fileJobs"></div>
+        <div id="fileError" class="error card-body" role="alert" hidden></div>
+      </section>
       <section class="card">
         <div class="card-head">
           <div><h2>最近任务</h2><small id="totals">最多显示 100 条</small></div>
@@ -497,6 +508,58 @@ async function toggleNotify() {
   text('notify', notices ? '关闭桌面通知' : '开启桌面通知');
   text('noticeHint', notices ? '本页打开时提醒任务结果和设备上下线' : '桌面通知已关闭');
 }
+const fileStates = {queued:'等待中',running:'传输中',paused:'已暂停',failed:'未完成',canceled:'已取消',completed:'已完成'};
+const fileRoutes = {'p2p-lan':'局域网直连','p2p-ipv6':'IPv6 直连',p2p:'P2P 直连',local:'本机复制',direct:'协商直连',relay:'Hub 中转'};
+const actionLabels = {pause:'暂停',resume:'继续',cancel:'取消',retry:'重试'};
+function quantity(n) {
+  if (!n) return '0 B';
+  const i = Math.min(4,Math.floor(Math.log2(n)/10));
+  return (n/1024**i).toFixed(i?1:0)+' '+['B','KiB','MiB','GiB','TiB'][i];
+}
+async function manageFile(job,action,button) {
+  if (button.disabled) return;
+  button.disabled = true;
+  alertAt('fileError','');
+  try {
+    await api('transfers/'+encodeURIComponent(job.id)+'/'+action,{});
+    await refresh();
+  } catch (err) { alertAt('fileError',err.message); }
+  finally {button.disabled=false;}
+}
+const openFiles = new Set();
+function drawFiles(items) {
+  $('filesPanel').hidden = !items.length;
+  const live = items.filter(j=>['queued','running','paused'].includes(j.state)).length;
+  text('fileTotals',live+' 个未完成 · 最近 '+items.length+' 条');
+  const rows=items.map(j=>{
+    const block=node('div','file-job'), top=node('div','row-between');
+    const desc=node('strong','title',deviceName(j.source.device_id)+' → '+deviceName(j.target.device_id));
+    const percent=j.verified?100:j.total?Math.min(99,Math.floor(100*j.bytes/j.total)):0;
+    top.append(desc,node('span','caption',fileStates[j.state]+' · '+percent+'%'));
+    const p=node('progress');p.max=100;p.value=percent;p.setAttribute('aria-label','已传输 '+percent+'%');
+    block.append(top,node('small','mono',j.source.path+' → '+j.target.path),p);
+    const eta=j.speed_bps?' · 预计剩余 '+Math.ceil((j.total-j.bytes)/j.speed_bps)+' 秒':'';
+    const state=j.verified?' · 校验通过':j.cleanup_pending?' · 等待设备清理缓存':j.state==='canceled'?' · 缓存已清理':'';
+    block.append(node('small','', (fileRoutes[j.route]||'等待设备')+' · '+quantity(j.bytes)+' / '+quantity(j.total)+' · '+quantity(j.speed_bps)+'/s'+eta+state));
+    const details=node('details');details.open=openFiles.has(j.id);
+    details.ontoggle=()=>details.open?openFiles.add(j.id):openFiles.delete(j.id);
+    details.append(node('summary','','传输详情'),node('small','mono',j.id+' · '+stamp(j.updated)),
+      node('small','', '文件 '+(j.files||0)+' · 跳过 '+(j.skipped||0)+' · 续传 '+quantity(j.resumed_bytes)+' · 中转流量 '+quantity(j.relay_bytes)+' · 分块 '+quantity(j.chunk_size)+' · 并发 '+(j.window||0)));
+    if (j.fallback) details.append(node('small','','切换中转的原因 · '+j.fallback));
+    block.append(details);
+    if (j.error || j.cleanup_error) block.append(node('small','error',j.cleanup_error||j.error));
+    const actions=node('div','row');
+    if(!j.cleanup_pending) for(const op of ({queued:['pause','cancel'],running:['pause','cancel'],paused:['resume','cancel'],failed:['retry','cancel']}[j.state]||[])) {
+      const b=node('button','btn btn-sm '+(op==='cancel'?'btn-danger':'btn-ghost'),actionLabels[op]);
+      b.onclick=()=>manageFile(j,op,b);
+      actions.append(b);
+    }
+    block.append(actions);
+    return block;
+  });
+  $('fileJobs').replaceChildren(...rows);
+  return live;
+}
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
@@ -504,8 +567,8 @@ async function refresh() {
   $('refresh').disabled = true;
   const id = current, index = requestIndex, prior = detail;
   try {
-    const [inventory, recent, page] = await Promise.all([
-      api('devices'),api('work'),api('work/events?after=' + cursor)
+    const [inventory, recent, page, files] = await Promise.all([
+      api('devices'),api('work'),api('work/events?after=' + cursor),api('transfers')
     ]);
     const signature = JSON.stringify(inventory.devices.map(d => [d.device_id,d.display_name,d.enabled,d.status,d.info?.recipes]));
     if (signature !== lastDevices && !pending) {
@@ -514,6 +577,7 @@ async function refresh() {
       catalog();
     }
     text('version',inventory.hub_version ? 'Hub ' + inventory.hub_version : '');
+    const fileCount = drawFiles(files.transfers || []);
     const listSignature = JSON.stringify(recent.runs);
     if (listSignature !== lastRuns && current === id && detail === prior) {
       runs = recent.runs;
@@ -531,7 +595,7 @@ async function refresh() {
     }
     alertAt('connection','');
     text('status',inventory.devices.filter(d => d.status === 'online').length + ' 台在线 · '
-      + recent.runs.filter(r => active(r.state)).length + ' 个未完成任务 · ' + new Date().toLocaleTimeString('zh-CN') + ' 更新');
+      + (recent.runs.filter(r => active(r.state)).length + fileCount) + ' 个未完成任务 · ' + new Date().toLocaleTimeString('zh-CN') + ' 更新');
   } catch (err) {
     alertAt('connection',err.message + ' 页面将自动重试。');
   } finally {

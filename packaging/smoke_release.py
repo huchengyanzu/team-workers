@@ -65,7 +65,7 @@ async def smoke(binary, archive, root, *, session_zero=False):
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), 20)
+            out, err = await asyncio.wait_for(proc.communicate(), 70 if args[:2] == ("transfer", "wait") else 20)
         finally:
             if proc.returncode is None:
                 proc.kill()
@@ -110,6 +110,7 @@ async def smoke(binary, archive, root, *, session_zero=False):
         cfg.chmod(0o600)
         client_env = env.copy()
         client_env.pop("REMOTE_TOKEN")
+        client_env["TW_STUN_URL"] = ""
         client_env["PATH"] = ""
         check = await asyncio.create_subprocess_exec(
             str(binary), "--runtime-check", cwd=root, env=client_env, stdout=asyncio.subprocess.PIPE
@@ -123,14 +124,16 @@ async def smoke(binary, archive, root, *, session_zero=False):
             str(binary), "--config", str(cfg), *options, "--once", cwd=root, env=client_env
         )
         try:
-            for _ in range(250):
+            for _ in range(1200):
                 if did in hub.conns:
                     break
                 if client.returncode is not None:
                     raise RuntimeError("client exited before handshake")
                 await asyncio.sleep(0.1)
             if did not in hub.conns or hub.conns[did].info.get("client_version") != VERSION:
-                raise RuntimeError("client offline or unexpected build version")
+                raise RuntimeError(f"client offline or unexpected build version (expected {VERSION})")
+            if not hub.conns[did].info.get("file_p2p"):
+                raise RuntimeError("The release package did not load the WebRTC dependencies")
             if sys.platform == "win32":
                 code, result = await hub.windesk(did, {"op": "status"}, 1)
                 expected = "waiting" if session_zero else "unavailable"
@@ -196,7 +199,45 @@ async def smoke(binary, archive, root, *, session_zero=False):
             if (await work("events"))["events"][-1]["kind"] != "ok":
                 raise RuntimeError("missing completion event")
             print(f"PASS version={VERSION}, submit={elapsed:.2f}s, replay, async output, event")
+            # A second packaged, unprivileged client. Both endpoints use temporary roots.
+            peer_id, peer_key = hub.create_device("other-client", "fixture", 1)
+            peer_cfg = root / "peer.json"
+            peer_cfg.write_text(json.dumps(dict(
+                device_id=peer_id, key=peer_key, allowed_roots=[str(root)], allowlist=[],
+                server_url="ws://127.0.0.1:%d" % ws_server.sockets[0].getsockname()[1],
+            )))
+            peer_cfg.chmod(0o600)
+            peer = await asyncio.create_subprocess_exec(
+                str(binary), "--config", str(peer_cfg), "--no-web", "--once", cwd=root, env=client_env
+            )
+            try:
+                for _ in range(1200):
+                    if peer_id in hub.conns or peer.returncode is not None:
+                        break
+                    await asyncio.sleep(0.1)
+                if peer_id not in hub.conns:
+                    raise RuntimeError("Second packaged device offline")
+                data = os.urandom(2 * 1024 * 1024 + 11)
+                (root / "binary fixture").write_bytes(data)
+                for mode in ("relay", "direct"):
+                    submitted = await command("transfer", "--route", mode, did + ":binary fixture", peer_id + ":" + mode)
+                    tid = submitted["transfers"][0]["id"]
+                    done = await command("transfer", "wait", tid, "--timeout", "50")
+                    if not done["verified"] or (root / mode).read_bytes() != data:
+                        raise RuntimeError("Transfer failed " + mode)
+                    if (mode == "direct") != (done["relay_bytes"] == 0):
+                        raise RuntimeError("Unexpected route")
+                    print("PASS packaged transfer", done["route"], done["bytes"], done["relay_bytes"],flush=True)
+            finally:
+                if peer_id in hub.conns:
+                    await hub.conns[peer_id].ws.close()
+                try:
+                    await asyncio.wait_for(peer.wait(), 10)
+                except asyncio.TimeoutError:
+                    peer.terminate()
+                    await peer.wait()
         finally:
+            await hub.file_jobs.close()
             await hub.workflows.close()
             if did in hub.conns:
                 await hub.conns[did].ws.close()
@@ -217,7 +258,9 @@ if __name__ == "__main__":
         help="Test a Windows background client without opening a desktop",
     )
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as folder:
+    # Shared Windows TEMP directories may allow other users to replace children.
+    # Keep the isolated device profile under the current account on that platform.
+    with tempfile.TemporaryDirectory(dir=Path.home() if os.name == "nt" else None) as folder:
         asyncio.run(
             smoke(
                 args.binary.resolve(),
