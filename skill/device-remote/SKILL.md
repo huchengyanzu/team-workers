@@ -145,6 +145,6 @@ python3 scripts/remote.py pull dev-xxxx 'C:\Users\user\Desktop\demo.txt' --overw
 首次配置：运行后自动开 `http://127.0.0.1:18770/`（占用顺延，只绑回环）→ 填服务端 `wss://hub.example.com/ws`（必须 `/ws` 结尾，写成 `/cn/ws` 会 404 离线）+ 设备 ID/私钥（管理台「创建设备」下发，只显示一次）+ 白名单全选 + 文件范围不限 → 「保存并连接」，显示「在线」即成功。
 
 Win 备用：配置页报 `CSRF check failed` 时用 `windows-setup.ps1` 直接写配置绕过页面。
-配置页有「开机自启动」（Win 写 HKCU Run；mac 写 LaunchAgent，后台启动不弹浏览器）和「退出程序」。
+Windows 和 macOS 的本机配置页提供「设备端登录自启」。它只控制当前用户的登录项，不控制另行安装的系统服务。Windows 的「打开桌面助手」和助手待命开关独立于设备端登录项。
 手动抑制弹浏览器：`--no-browser`（三端）或 Mac `TEAM_WORKERS_NO_BROWSER=1`。
 上线后用 `list` 找 device_id 即可 exec / 文件工具。

@@ -49,14 +49,14 @@ class Standby(unittest.TestCase):
                 self.assertIs(desk.standby(), expected)
                 self.assertEqual(run.call_args.args[0], [str(desk.exe), "--standby"])
 
-    def test_login_role_does_not_register_second_hub_client(self):
-        api = device.DeviceWebApi(device.DeviceState(desk=DesktopBroker(), config={}), 18775, None)
-        self.assertEqual(api._win_startup_name(), "TeamWorkersDesktop")
-        self.assertTrue(api._win_run_command().endswith(" --desktop-standby --web-port 18775"))
-        self.assertNotIn("--config", api._win_run_command())
-        api.state.desk = WinDesk()
-        self.assertEqual(api._win_startup_name(), "TeamWorkersDevice")
-        self.assertIn("--config", api._win_run_command())
+    def test_login_roles_have_separate_commands(self):
+        api = device.DeviceWebApi(device.DeviceState(desk=DesktopBroker(), config_path="my device.json"), 18775, None)
+        self.assertEqual(api._win_startup_name("assistant"), "TeamWorkersDesktop")
+        self.assertTrue(api._win_run_command("assistant").endswith(" --desktop-standby --web-port 18775"))
+        self.assertNotIn("--config", api._win_run_command("assistant"))
+        self.assertEqual(api._win_startup_name("device"), "TeamWorkersDevice")
+        self.assertIn('--config "my device.json" --web-port 18775 --no-browser', api._win_run_command("device"))
+        self.assertNotIn("desktop", api._win_run_command("device").split("--config")[-1])
 
     def test_lock_state(self):
         self.assertEqual(_lock_state([1, 0, 4, 0, 0], 4), "locked")

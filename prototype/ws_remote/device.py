@@ -472,8 +472,10 @@ def main() -> None:
             asyncio.run(run_assistant(assistant, args.web_port or 18770))
         except (EOFError, KeyboardInterrupt):
             print("桌面助手已断开，共享结束。")
-        except (OSError, RuntimeError, ValueError, asyncio.TimeoutError) as exc:
-            raise SystemExit("桌面助手连接失败，请检查本机后台和端口。%s" % exc) from exc
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from exc
+        except (OSError, ValueError, asyncio.TimeoutError) as exc:
+            raise SystemExit(f"桌面助手未连上本机设备端，请检查端口 {args.web_port or 18770}。{exc}") from exc
         return
     default_config = resolve_default_config(_exe, app_mode)
     if args.web_port == -1:

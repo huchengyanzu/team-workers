@@ -257,11 +257,18 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             patch("sys.argv", ["device", "--desktop-assistant"]),
             patch.object(ds, "execution_context", return_value=BACKGROUND),
         ):
-            with self.assertRaisesRegex(SystemExit, "普通 Windows 桌面"):
+            with self.assertRaisesRegex(SystemExit, "后台会话无法显示窗口"):
                 ops.device.main()
             resolve.assert_not_called()
             load.assert_not_called()
             run.assert_not_called()
+
+    async def test_elevated_launch_reports_admin_terminal_before_connecting(self):
+        with (patch.object(ds, "execution_context", return_value=windows_context(2, True, True)),
+              patch.object(asyncio, "open_connection") as connect):
+            with self.assertRaisesRegex(RuntimeError, "管理员终端"):
+                await ds.run_assistant(DesktopFixture("selecting"), 18770)
+            connect.assert_not_called()
 
     def test_no_source_mode_peer_trust(self):
         with patch.object(ds.sys, "frozen", False, create=True):

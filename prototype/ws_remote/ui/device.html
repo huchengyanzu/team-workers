@@ -40,14 +40,14 @@
       <div class="row gap-2" style="align-items:center;flex-wrap:wrap">
         <span class="badge badge-brand badge-plain" id="client-version">设备端</span>
         <label class="switch-row" id="autostart-label" title="登录系统后自动启动设备端（后台运行，不自动弹浏览器）">
-          <span class="switch"><input type="checkbox" id="autostart-toggle"><span class="switch-track"></span></span>
-          <span id="autostart-text">开机自启动</span>
+          <span class="switch"><input type="checkbox" id="autostart-toggle" disabled><span class="switch-track"></span></span>
+          <span id="autostart-text">设备端登录自启</span>
         </label>
-        <button class="btn btn-ghost btn-sm" id="btn-windesk" style="display:none" type="button">共享测试窗口</button>
         <button class="btn btn-ghost btn-sm" id="btn-quit" type="button" title="关闭本机设备端进程">退出程序</button>
       </div>
     </div>
 
+    <div class="card-sub" id="startup-hint" role="status" style="margin-bottom:var(--sp-4)"></div>
     <!-- 连接状态 + 本机信息 -->
     <div class="panel-grid-2" style="margin-bottom:var(--sp-6)">
       <div class="card card-pad">
@@ -62,6 +62,17 @@
         </div>
         <div class="card-sub" id="sample-status" style="margin:var(--sp-5) 0 var(--sp-3)">正在读取资源用量…</div>
         <dl class="kv-grid" id="resource-info"></dl>
+        <section id="desktop-controls" class="hidden" style="margin-top:var(--sp-6)">
+          <div class="row gap-2" style="align-items:center;justify-content:space-between;flex-wrap:wrap">
+            <strong>桌面助手</strong>
+            <button class="btn btn-primary btn-sm" id="btn-windesk" type="button" disabled>打开桌面助手</button>
+          </div>
+          <div class="card-sub" id="desktop-hint" role="status" style="margin:var(--sp-3) 0"></div>
+          <label class="switch-row hidden" id="assistant-label">
+            <span class="switch"><input type="checkbox" id="assistant-toggle" disabled><span class="switch-track"></span></span>
+            <span>登录时打开助手待命面板</span>
+          </label>
+        </section>
       </div>
       <div class="card card-pad">
         <div class="card-sub" style="margin-bottom:var(--sp-3)">本机信息</div>
@@ -256,33 +267,77 @@
     }
 
     /* ---------- 开机自启动 / 退出程序 ---------- */
+    var startupSaving = false;
+    function showStartup(d) {
+      $('autostart-toggle').disabled = !d.supported;
+      $('autostart-toggle').checked = !!d.enabled;
+      $('autostart-label').title = d.hint || '';
+      $('startup-hint').textContent = d.hint || '';
+      var hasPanel = typeof d.assistant_enabled === 'boolean';
+      $('assistant-label').classList.toggle('hidden', !hasPanel);
+      $('assistant-toggle').disabled = !hasPanel;
+      $('assistant-toggle').checked = !!d.assistant_enabled;
+    }
     async function loadAutostart() {
       try {
         var res = await api('/api/local/autostart');
-        var d = res.data || {};
-        var box = $('autostart-toggle');
-        box.disabled = !d.supported;
-        box.checked = !!d.enabled;
-        $('autostart-text').textContent = d.assistant ? '登录时打开桌面助手' : '开机自启动';
-        $('autostart-label').title = d.hint || '登录系统后自动启动设备端';
-      } catch (e) { /* 本地服务不可达时保持默认 */ }
-    }
-    async function setAutostart(enabled) {
-      var box = $('autostart-toggle');
-      box.disabled = true;
-      try {
-        var res = await api('/api/local/autostart', { method: 'POST', body: { enabled: enabled } });
-        if (res.ok && res.data && res.data.ok) {
-          box.checked = !!res.data.enabled;
-          toast((enabled ? '已开启' : '已关闭') + $('autostart-text').textContent);
-        } else {
-          box.checked = !enabled;
-          toast((res.data && res.data.error) || '设置失败，请重试', 'err');
-        }
+        if (!res.ok) throw new Error(res.data.error || '无法读取登录项');
+        showStartup(res.data);
       } catch (e) {
-        box.checked = !enabled;
-        toast('无法连接本地配置服务', 'err');
-      } finally { box.disabled = false; }
+        $('startup-hint').textContent = '读取登录项失败，请刷新重试。' + e.message;
+      }
+    }
+    async function setAutostart(target, enabled) {
+      if (startupSaving) return;
+      startupSaving = true;
+      $('autostart-toggle').disabled = $('assistant-toggle').disabled = true;
+      try {
+        var res = await api('/api/local/autostart', {method:'POST', body:{target:target, enabled:enabled}});
+        if (!res.ok || !res.data.ok) throw new Error(res.data.error || '设置未生效');
+        showStartup(res.data);
+        toast((target === 'device' ? '设备端登录自启' : '助手登录自启') + (enabled ? '已开启' : '已关闭'));
+      } catch (e) {
+        $(target === 'device' ? 'autostart-toggle' : 'assistant-toggle').checked = !enabled;
+        await loadAutostart();
+        toast(e.message || '设置失败，请重试', 'err');
+      } finally { startupSaving = false; }
+    }
+
+    var desktop = null, online = false, opening = false;
+    function renderDesktop() {
+      var panel = $('desktop-controls'), btn = $('btn-windesk');
+      panel.classList.toggle('hidden', !(desktop && desktop.installed));
+      if (!desktop || !desktop.installed) return;
+      var phase = desktop.assistant;
+      var hint = '在本机选择并确认窗口后才开始共享。关闭助手即可结束。';
+      var canOpen = true;
+      if (!online) { hint = '请先连接设备端。'; canOpen = false; }
+      else if (phase === 'sharing') { hint = '正在共享选定窗口。关闭助手即可结束。'; canOpen = false; }
+      else if (phase === 'selecting') { hint = '请在已打开的助手里选择并确认窗口。'; canOpen = false; }
+      else if (phase === 'waiting') {
+        hint = '后台运行在会话 0。首次点击会为当前用户注册助手链接，请在普通浏览器中允许打开应用。选择并确认窗口后才共享。';
+      } else if (!desktop.interactive) {
+        hint = '请在普通用户桌面启动设备端。管理员窗口无法打开助手。'; canOpen = false;
+      }
+      btn.textContent = opening ? '正在打开…' : phase === 'sharing' ? '共享中' : phase === 'selecting' ? '等待选择' : '打开桌面助手';
+      btn.disabled = opening || !canOpen;
+      $('desktop-hint').textContent = hint;
+    }
+    async function openDesktop() {
+      if (opening || $('btn-windesk').disabled) return;
+      opening = true;
+      renderDesktop();
+      try {
+        var res = await api('/api/local/windesk', {method:'POST'});
+        if (!res.ok || !res.data.ok) throw new Error(res.data.error || '无法打开桌面助手');
+        if (res.data.open_in_browser) {
+          window.location.href = 'teamworkers-desktop:open';
+          toast('请在浏览器中确认打开桌面助手。未弹窗时请检查浏览器是否以管理员身份运行。');
+        } else if (res.data.already_open) toast('请使用已打开的助手窗口');
+        else toast('请在桌面助手中选择窗口');
+        setTimeout(loadInfo, 2000);
+      } catch (e) { toast(e.message || '无法连接本机设备端', 'err'); }
+      finally { opening = false; renderDesktop(); }
     }
     async function quitApp() {
       if (!window.confirm('确定要退出本机设备端吗？退出后将不再保持在线。')) return;
@@ -321,6 +376,8 @@
     function applyStatus(s) {
       s = s || {};
       var key = s.state || s.status || 'unconfigured';
+      online = key === 'online';
+      renderDesktop();
       var m = STATUS[key] || STATUS.unconfigured;
       var orb = $('status-orb');
       orb.className = 'status-orb' + (m.orb ? ' ' + m.orb : '');
@@ -372,9 +429,8 @@
         var res = await api('/api/local/info');
         if (!res.ok) throw new Error('info');
         var d = res.data || {}, deps = d.dependencies || {}, execution = d.execution || {};
-        $('btn-windesk').style.display = d.windesk && d.windesk.installed && !d.windesk.assistant ? '' : 'none';
-        $('btn-windesk').disabled = !(d.windesk && d.windesk.interactive);
-        $('btn-windesk').title = '需要在普通用户已解锁的桌面上选择一个测试窗口';
+        desktop = d.windesk;
+        renderDesktop();
         $('client-version').textContent = '设备端 ' + (d.client_version ? 'v' + d.client_version : '版本未上报');
         renderResources(d);
         var box = $('host-info'); clear(box);
@@ -384,11 +440,7 @@
           box.appendChild(kv('Windows 桌面', stateLabels[execution.desktop_state] || '未知'));
         }
         if (d.windesk && d.windesk.assistant) {
-          var labels = { waiting: '等待本机用户打开桌面助手', selecting: '本机用户正在选择窗口', sharing: '正在共享测试窗口' };
-          box.appendChild(kv('WinDesk', labels[d.windesk.assistant] || '不可用'));
-          if (d.windesk.assistant === 'waiting') {
-            box.appendChild(kv('登录后运行', 'team-workers-device-win.exe --desktop-assistant --web-port ' + location.port));
-          }
+          box.appendChild(kv('运行方式', '后台会话 · 桌面助手独立运行'));
         }
         box.appendChild(kv('平台 / 架构', (d.platform || '—') + ' / ' + (d.arch || '—')));
         box.appendChild(kv('客户端 Python', d.python));
@@ -640,15 +692,9 @@
     $('clear-all').addEventListener('click', clearAll);
     $('custom-cmd').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); addCustom(); } });
     $('btn-save').addEventListener('click', save);
-    $('autostart-toggle').addEventListener('change', function () { setAutostart(this.checked); });
-    $('btn-windesk').addEventListener('click', async function () {
-      try {
-        var res = await api('/api/local/windesk', {method:'POST'});
-        if (!res.ok) toast(res.data.error || '无法打开 WinDesk', 'err');
-        else if (res.data.already_open) toast('请使用已打开的 WinDesk 窗口，共享设置保持不变');
-        else toast('请在 WinDesk 中选择窗口并开始共享');
-      } catch (e) { toast('无法连接本机设备端', 'err'); }
-    });
+    $('autostart-toggle').addEventListener('change', function () { setAutostart('device', this.checked); });
+    $('assistant-toggle').addEventListener('change', function () { setAutostart('assistant', this.checked); });
+    $('btn-windesk').addEventListener('click', openDesktop);
     $('btn-quit').addEventListener('click', quitApp);
 
     // 文件访问范围

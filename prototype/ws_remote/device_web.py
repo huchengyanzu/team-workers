@@ -27,6 +27,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import plistlib
+import tempfile
+from xml.parsers.expat import ExpatError
 import socket
 import struct
 import os
@@ -38,7 +41,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from exec_server import (private_directory, user_data_dir, win_current_sid,
                          win_process_sid, win_tcp_owner_pid, write_private_text)
-from xml.sax.saxutils import escape as _xml_escape
 from desktop_session import DesktopBroker, ENDPOINT, PROTOCOL, peer_session
 
 
@@ -241,13 +243,19 @@ class DeviceWebApi:
                 self._json(writer, 200, self._browse(query.get("path", [""])[0]))
                 return
             if method == "GET" and path == "/api/local/autostart":
-                self._json(writer, 200, self._autostart_status())
+                self._json(writer, 200, await asyncio.to_thread(self._autostart_status))
                 return
             if method == "POST" and path == "/api/local/autostart":
                 if not self._origin_ok(headers) or headers.get("x-local-config") != "1":
                     self._json(writer, 403, {"error": "CSRF check failed"})
                     return
-                self._json(writer, 200, self._set_autostart(bool(body.get("enabled"))))
+                target = body.get("target", "device")
+                if (type(body.get("enabled")) is not bool or target not in ("device", "assistant")
+                        or (target == "assistant" and not self._has_assistant())):
+                    self._json(writer, 400, {"error": "无效的登录启动设置"})
+                    return
+                result = await asyncio.to_thread(self._set_autostart, body["enabled"], target)
+                self._json(writer, 200 if result["ok"] else 409, result)
                 return
             if method == "POST" and path == ENDPOINT:
                 if ("origin" in headers or headers.get("x-local-config") != "1" or length
@@ -276,7 +284,13 @@ class DeviceWebApi:
                         or self.state.config.get("policy_mode", "off") != "off" or self.state.config.get("host_root")):
                     self._json(writer, 409, {"error": "请先连接 Windows 设备端"})
                     return
-                result = self.state.desk.open_local()
+                if self._has_assistant():
+                    if self.state.desk.link:
+                        result = {"ok": True, "already_open": True}
+                    else:
+                        result = await asyncio.to_thread(self._desktop_launcher)
+                else:
+                    result = self.state.desk.open_local()
                 self._json(writer, 200 if result.get("ok") else 409, result)
                 return
             if method == "POST" and path == "/api/local/exit":
@@ -357,127 +371,143 @@ class DeviceWebApi:
     def _mac_plist(self) -> Path:
         return Path.home() / "Library" / "LaunchAgents" / (self._AUTOSTART_LABEL + ".plist")
 
+    def _has_assistant(self):
+        return isinstance(self.state.desk, DesktopBroker)
+
     def _launch_command(self) -> list[str]:
-        """自启动时要执行的命令。macOS 通过 open -a 启动 app，避免绕开 bundle 环境。"""
-        if sys.platform == "darwin":
-            exe = Path(sys.executable).resolve()
-            # launchd 直接拉起 bundle 内的 Mach-O：环境变量（TEAM_WORKERS_NO_BROWSER=1）
-            # 一定可达进程；用 open -a 时 GUI app 未必继承 launchd 的环境。
-            if ".app/Contents/" in str(exe):
-                return [str(exe)]
-            # 源码/旧版启动场景：逐级向上找 bundle，复用启动台入口。
-            for parent in exe.parents:
-                if parent.name.endswith(".app") and parent.is_dir():
-                    return ["/usr/bin/open", "-a", str(parent)]
-            launcher = exe.parent / "launcher"
-            if launcher.is_file():
-                return [str(launcher)]
-            return [str(exe)]
-        return [sys.executable]
+        # A source checkout must launch the script, not an empty Python interpreter.
+        args = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            args.append(str(Path(__file__).with_name("device.py").absolute()))
+        if self.state.config_path:
+            args.extend(["--config", self.state.config_path])
+        return args + ["--web-port", str(self.port), "--no-browser"]
 
-    def _win_startup_name(self):
-        return "TeamWorkersDesktop" if isinstance(self.state.desk, DesktopBroker) else "TeamWorkersDevice"
+    _WIN_RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    _WIN_LAUNCHER = r"Software\Classes\teamworkers-desktop"
 
-    def _win_run_command(self) -> str:
-        args = list(self._launch_command())
-        if isinstance(self.state.desk, DesktopBroker):
-            return subprocess.list2cmdline(args + ["--desktop-standby", "--web-port", str(self.port)])
-        args += ["--config", self.state.config_path or "device.json",
-                 "--web-port", "18770", "--no-browser"]
-        import subprocess as _sp
-        return _sp.list2cmdline(args)
+    def _desktop_launcher(self):
+        """Register only the fixed, visible window chooser on explicit local request."""
+        if sys.platform != "win32" or not getattr(sys, "frozen", False):
+            return {"ok": False, "error": "请使用 Windows 设备端发行包"}
+        import winreg
+        # The URI is deliberately not interpolated into the command. The browser
+        # asks Windows to open the app in the user's own interactive session.
+        cmd = subprocess.list2cmdline([sys.executable, "--desktop-assistant", "--web-port", str(self.port)])
+        title = "URL:Team Workers Desktop"
+        try:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, self._WIN_LAUNCHER, 0,
+                                    winreg.KEY_READ | winreg.KEY_WRITE) as root:
+                try:
+                    owner = winreg.QueryValueEx(root, "")[0]
+                except FileNotFoundError:
+                    owner = None
+                if owner not in (None, title):
+                    return {"ok": False, "error": "桌面助手链接已被其他应用占用"}
+                winreg.SetValueEx(root, "", 0, winreg.REG_SZ, title)
+                with winreg.CreateKeyEx(root, r"shell\open\command", 0, winreg.KEY_SET_VALUE) as key:
+                    winreg.SetValueEx(key, "", 0, winreg.REG_SZ, cmd)
+                winreg.SetValueEx(root, "URL Protocol", 0, winreg.REG_SZ, "")
+        except OSError as exc:
+            return {"ok": False, "error": f"无法为当前用户启用桌面助手链接：{exc}"}
+        return {"ok": True, "open_in_browser": True}
+
+    @staticmethod
+    def _win_startup_name(target):
+        return {"device": "TeamWorkersDevice", "assistant": "TeamWorkersDesktop"}[target]
+
+    def _win_run_command(self, target) -> str:
+        if target == "assistant":
+            return subprocess.list2cmdline(
+                [sys.executable, "--desktop-standby", "--web-port", str(self.port)])
+        # A fixed port prevents a login instance from connecting to the Hub
+        # a second time when a Session 0 instance already owns this endpoint.
+        return subprocess.list2cmdline(self._launch_command())
+
+    def _win_enabled(self, target):
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self._WIN_RUN, 0, winreg.KEY_READ) as key:
+                return bool(winreg.QueryValueEx(key, self._win_startup_name(target))[0])
+        except FileNotFoundError:
+            return False
 
     def _autostart_status(self) -> dict:
         if sys.platform == "darwin":
-            return {"enabled": self._mac_plist().is_file(), "supported": True,
-                    "platform": "mac", "hint": "登录后自动在后台启动设备端，不自动弹浏览器"}
-        if os.name == "nt":
-            import winreg
-            try:
-                with winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER,
-                    r"Software\Microsoft\Windows\CurrentVersion\Run",
-                    0, winreg.KEY_READ,
-                ) as key:
-                    winreg.QueryValueEx(key, self._win_startup_name())
-                    enabled = True
-            except FileNotFoundError:
-                enabled = False
-            except Exception:
-                enabled = False
-            return {"enabled": enabled, "supported": True, "platform": "win",
-                    "assistant": isinstance(self.state.desk, DesktopBroker),
-                    "hint": ("登录后打开桌面助手，不共享窗口，也不改变后台启动方式"
-                             if isinstance(self.state.desk, DesktopBroker) else "登录后自动在后台启动设备端")}
-        return {"enabled": False, "supported": False, "platform": "other",
-                "hint": "当前平台暂不支持一键开关，请自行添加到系统启动项"}
-
-    @staticmethod
-    def _launchctl(action: str, target: Path) -> tuple[bool, str]:
-        try:
-            r = subprocess.run(["/bin/launchctl", action, str(target)],
-                               capture_output=True, text=True, timeout=10)
-            return r.returncode == 0, (r.stderr or r.stdout).strip()
-        except Exception as exc:
-            return False, str(exc)
-
-    def _set_autostart(self, enabled: bool) -> dict:
-        if sys.platform == "darwin":
             plist = self._mac_plist()
-            if plist.is_file():
-                self._launchctl("unload", plist)
-            if not enabled:
+            enabled = plist.is_file()
+            hint = "下次登录时生效，不会中断当前连接。"
+            if enabled:
                 try:
-                    plist.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    return {"ok": False, "error": "删除启动项失败: %s" % exc,
-                            **self._autostart_status()}
-                return {"ok": True, **self._autostart_status()}
-            plist.parent.mkdir(parents=True, exist_ok=True)
-            args_xml = "\n".join(
-                "      <string>%s</string>" % _xml_escape(str(x)) for x in self._launch_command())
-            plist.write_text(
-                '<?xml version="1.0" encoding="UTF-8"?>\n'
-                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-                '<plist version="1.0">\n<dict>\n'
-                '  <key>Label</key>\n  <string>%s</string>\n'
-                '  <key>ProgramArguments</key>\n  <array>\n%s\n  </array>\n'
-                '  <key>EnvironmentVariables</key>\n  <dict>\n'
-                '    <key>TEAM_WORKERS_NO_BROWSER</key><string>1</string>\n'
-                '  </dict>\n'
-                '  <key>RunAtLoad</key>\n  <true/>\n'
-                '  <key>KeepAlive</key>\n  <false/>\n'
-                '</dict>\n</plist>\n' % (self._AUTOSTART_LABEL, args_xml),
-                encoding="utf-8")
-            ok, err = self._launchctl("load", plist)
-            if not ok and "already loaded" not in err.lower():
-                return {"ok": False, "error": "注册启动项失败: %s" % err,
-                        **self._autostart_status()}
-            return {"ok": True, **self._autostart_status()}
-        if os.name == "nt":
-            import winreg
-            try:
-                with winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER,
-                    r"Software\Microsoft\Windows\CurrentVersion\Run",
-                    0, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE,
-                ) as key:
+                    job = plistlib.loads(plist.read_bytes())
+                    args = job.get("ProgramArguments") or []
+                    if (job.get("Label") != self._AUTOSTART_LABEL or not job.get("RunAtLoad")
+                            or not args or not Path(args[0]).is_file()):
+                        raise ValueError()
+                    if job.get("KeepAlive"):
+                        hint = "检测到旧版常驻启动项。关闭自启后，下次登录不再启动，当前进程不受影响。"
+                except (OSError, ValueError, TypeError, AttributeError, ExpatError, plistlib.InvalidFileException):
+                    hint = "启动项已损坏或程序已移动。关闭后重新开启即可更新路径。"
+            return {"enabled": enabled, "supported": True, "platform": "mac", "hint": hint}
+        if sys.platform == "win32":
+            broker = self._has_assistant()
+            return {"enabled": self._win_enabled("device"), "supported": True, "platform": "win",
+                    "assistant_enabled": self._win_enabled("assistant") if broker else None,
+                    "hint": ("只管理当前用户登录时启动设备端。已运行的后台及系统服务不受影响。"
+                             if broker else "登录后自动在后台启动设备端，不打开浏览器。")}
+        return {"enabled": False, "supported": False, "platform": "other",
+                "hint": "当前平台请使用系统启动项管理登录自启。"}
+
+    def _set_mac_login(self, enabled):
+        # launchctl unload can terminate the very process answering this request.
+        # Login agents are read at the next login. Never restart the live client.
+        plist = self._mac_plist()
+        if not enabled:
+            plist.unlink(missing_ok=True)
+            return
+        data = plistlib.dumps({
+            "Label": self._AUTOSTART_LABEL, "ProgramArguments": self._launch_command(),
+            "RunAtLoad": True, "KeepAlive": False,
+            "EnvironmentVariables": {"TEAM_WORKERS_NO_BROWSER": "1"},
+        })
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        stream = tempfile.NamedTemporaryFile(dir=plist.parent, delete=False)
+        tmp = Path(stream.name)
+        try:
+            with stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            tmp.replace(plist)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _set_autostart(self, enabled: bool, target="device") -> dict:
+        try:
+            if sys.platform == "darwin" and target == "device":
+                self._set_mac_login(enabled)
+            elif sys.platform == "win32" and (target == "device" or
+                                              (target == "assistant" and self._has_assistant())):
+                import winreg
+                with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, self._WIN_RUN, 0,
+                                        winreg.KEY_SET_VALUE) as key:
+                    name = self._win_startup_name(target)
                     if enabled:
-                        winreg.SetValueEx(key, self._win_startup_name(), 0,
-                                          winreg.REG_SZ, self._win_run_command())
+                        winreg.SetValueEx(key, name, 0, winreg.REG_SZ, self._win_run_command(target))
                     else:
                         try:
-                            winreg.DeleteValue(key, self._win_startup_name())
+                            winreg.DeleteValue(key, name)
                         except FileNotFoundError:
                             pass
-                return {"ok": True, **self._autostart_status()}
-            except Exception as exc:
-                return {"ok": False, "error": "设置启动项失败: %s" % exc,
-                        **self._autostart_status()}
-        return {"ok": False, "error": "当前平台不支持", **self._autostart_status()}
+            else:
+                return {"ok": False, "error": "当前模式不支持该启动项"}
+            status = self._autostart_status()
+            field = "assistant_enabled" if target == "assistant" else "enabled"
+            if status[field] != enabled:
+                return {"ok": False, "error": "启动项未生效，请检查系统登录项设置", **status}
+            return {"ok": True, **status}
+        except OSError as exc:
+            return {"ok": False, "error": f"设置启动项失败：{exc}"}
 
     def _json(self, writer, status: int, obj: dict) -> None:
         self._write(writer, status, json.dumps(obj, ensure_ascii=False).encode("utf-8"),

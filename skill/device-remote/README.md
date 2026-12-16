@@ -213,7 +213,7 @@ python3 scripts/remote.py --json list
 
 **首次配置**：运行后自动打开本地配置页 `http://127.0.0.1:18770/`（只绑回环），
 填入服务端地址 `wss://hub.example.com/ws`、设备 ID 与私钥（管理台「设备管理 → 创建设备」下发，私钥只显示一次），
-点「保存并连接」显示「在线」即可。配置页还有「开机自启动」开关和「退出程序」按钮。
+点「保存并连接」显示「在线」即可。Windows 和 macOS 可在配置页切换「设备端登录自启」。Windows 的桌面助手有独立的[本机入口](WINDESK.md#在本机启动)。
 
 设备上线后用 `python3 scripts/remote.py list` 找到它的 device_id，即可用本 skill 遥控。
 注意：设备端填的是**私钥**，本 skill 填的是**控制 token**，二者不同、不要混用。

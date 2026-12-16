@@ -223,8 +223,13 @@ class DesktopBroker:
 
 async def run_assistant(desk, port):
     """Interactive local invocation only. Never connect to the Hub or read device.json."""
-    if "desktop" not in execution_context().get("modes", []) or not desk.installed:
-        raise RuntimeError("请在已登录的普通 Windows 桌面启动助手")
+    context = execution_context()
+    if context.get("session_id") == 0:
+        raise RuntimeError("后台会话无法显示窗口，请从本机浏览器的设备配置页打开桌面助手")
+    if context.get("elevated"):
+        raise RuntimeError("助手不能在管理员终端启动。请用同一账号的非提权浏览器打开设备配置页，点击“打开桌面助手”")
+    if "desktop" not in context.get("modes", []) or not desk.installed:
+        raise RuntimeError("请在已登录的普通 Windows 桌面使用包含助手的设备端发行包")
     reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 4)
     try:
         if await asyncio.to_thread(peer_session, writer, background=True) != 0:
