@@ -1,8 +1,6 @@
 """Durable device-to-device jobs. The Hub handles signalling and opaque relay frames."""
 
 import asyncio
-from contextlib import closing
-from dataclasses import dataclass, field
 import hashlib
 import ipaddress
 import json
@@ -12,6 +10,10 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import closing
+from dataclasses import dataclass, field
+
+from transfer_paths import ROUTES, Pair, Routes
 
 
 def endpoint(value, devices):
@@ -111,6 +113,52 @@ class Attempt:
     ready: set = field(default_factory=set)
     signaled: set = field(default_factory=set)
     handshake_start: float | None = None
+    v2: bool = False
+    pair: Pair | None = None
+    reuse_id: str | None = None
+    reserved: set = field(default_factory=set)
+    preferred: str | None = None
+    data_start: float | None = None
+    reused: bool = False
+
+    def configure(self, routes):
+        self.v2 = self.mode != "cleanup" and all(
+            c.info.get("file_protocol") == 2 for c in self.peers.values()
+        )
+        if not self.v2:
+            return {}
+        if self.mode != "direct":
+            return {"protocol": 2}
+        self.pair = routes.pair(self.peers)
+        self.reuse_id, self.preferred, streams = self.pair.acquire(
+            self.peers["source"].device_id, time.monotonic(), fresh=self.job.get("_fresh", False)
+        )
+        return dict(protocol=2, pair_id=self.pair.id, reuse_id=self.reuse_id,
+                    preferred=self.preferred, streams=streams)
+
+    def sample(self, msg):
+        diag = self.job["diagnostics"]
+        first = msg.get("first_payload_ms")
+        if type(first) is int and 0 <= first < 2**53:
+            diag["first_payload_ms"] = first
+        packets, retries = msg.get("packets"), msg.get("retransmits")
+        if (type(packets) is int and type(retries) is int
+                and 0 <= retries <= packets < 2**63 and packets):
+            diag.update(packets=packets, retransmits=retries,
+                        retransmit_ppm=round(retries * 1_000_000 / packets))
+        rtt = msg.get("rtt_ms")
+        if type(rtt) is int and 0 <= rtt <= 60000:
+            diag["rtt_ms"] = rtt
+
+    def complete_stats(self):
+        if not self.pair or self.data_start is None:
+            return
+        elapsed = time.monotonic() - self.data_start
+        j = self.job
+        diag = j["diagnostics"]
+        diag["data_ms"] = round(elapsed * 1000)
+        if j.get("wire_bytes", 0) >= 256 * 1024 and not j.get("limit_bps") and elapsed > 0:
+            diag["goodput_bps"] = round(j["wire_bytes"] / elapsed)
 
     def finish_handshake(self, error=None):
         if self.mode != "direct":
@@ -146,6 +194,7 @@ class TransferJobs:
         self.hub = hub
         self.live = {}
         self.attempts = {}
+        self.routes = Routes()
         self.loop = None
         self.wake = asyncio.Event()
         hub._x("""CREATE TABLE IF NOT EXISTS transfer_jobs(
@@ -343,6 +392,7 @@ class TransferJobs:
                                 route=None,
                                 _relay=False,
                                 _retry=0,
+                                _fresh=False,
                                 _due=0,
                                 _retain=0,
                                 _expires=time.time() + 86400,
@@ -367,6 +417,15 @@ class TransferJobs:
         if j["state"] != "running":
             return
         a.finish_handshake(error)
+        if a.pair:
+            selected = j["route"] if j["route"] in ROUTES else a.preferred
+            a.pair.penalize(a.peers["source"].device_id, selected)
+        # A cached path may have expired at either end. Try fresh ICE once
+        # before falling back. Never reuse the failed channel on this attempt.
+        if a.reused and not j.get("_fresh"):
+            self.save(j, state="queued", _fresh=True, speed_bps=0, error=error[:200])
+            self.wake.set()
+            return
         if a.mode == "direct" and j["requested_route"] == "auto":
             self.save(j, state="queued", _relay=True, speed_bps=0, fallback=error[:200])
         elif j.get("_retry", 0) < 3:
@@ -379,10 +438,18 @@ class TransferJobs:
         self.wake.set()
 
     async def stop(self, a):
-        self.attempts.pop(a.nonce, None)
-        await asyncio.gather(*(a.send(role, "stop") for role in a.peers), return_exceptions=True)
+        if self.attempts.pop(a.nonce, None) is None:
+            return
+        keep = bool(a.pair and a.job["state"] == "completed" and a.job.get("verified"))
+        sent = await asyncio.gather(
+            *(a.send(role, "stop", keep=keep) for role in a.peers), return_exceptions=True
+        )
+        if keep and not any(isinstance(value, BaseException) for value in sent):
+            a.pair.remember(a.peers["source"].device_id, a.job["route"], a.job["diagnostics"],
+                            a.reuse_id if a.reused else a.nonce, time.monotonic())
 
     async def tick(self):
+        self.routes.prune(self.hub.conns)
         now = time.time()
         for a in list(self.attempts.values()):
             j = a.job
@@ -444,6 +511,10 @@ class TransferJobs:
             if mode == "local":
                 peers.pop("source")
             a = Attempt(j, peers, mode)
+            opts = a.configure(self.routes)
+            if not cleaning:
+                for field_name in ("wire_bytes", "delta_bytes", "batches", "chunk_size", "window"):
+                    j.pop(field_name, None)
             self.attempts[a.nonce] = a
             if not cleaning:
                 self.save(
@@ -462,6 +533,7 @@ class TransferJobs:
                         overwrite=j["overwrite"],
                         limit_bps=j["limit_bps"],
                         ack_risk=j["ack_risk"],
+                        **opts,
                         **({"stun_url": stun} if stun else {}),
                     )
             except Exception as exc:
@@ -513,11 +585,18 @@ class TransferJobs:
             if op == "ready":
                 if role not in a.ready:
                     a.ready.add(role)
+                    if a.reuse_id and msg.get("reserved") is True:
+                        a.reserved.add(role)
                     if len(a.ready) == len(a.peers):
                         if a.mode == "direct":
                             a.handshake_start = time.monotonic()
+                            if a.pair:
+                                a.reused = len(a.reserved) == 2
+                                j["diagnostics"]["reused"] = a.reused
+                                if a.preferred:
+                                    j["diagnostics"]["preferred"] = a.preferred
                         for r in a.peers:
-                            await a.send(r, "go")
+                            await a.send(r, "go", reuse=a.reused)
             elif op == "signal" and other in a.peers and isinstance(msg.get("signal"), dict):
                 if role in a.signaled or len(json.dumps(msg["signal"])) > 40000:
                     self.interrupted(a, "invalid signal")
@@ -526,10 +605,12 @@ class TransferJobs:
                 if a.mode == "direct":
                     j["diagnostics"][role] = candidate_stats(msg)
                 await a.send(other, "signal", signal=msg["signal"])
-            elif op == "connected" and a.mode == "direct" and len(a.signaled) == 2:
+            elif op == "connected" and a.mode == "direct" and (a.reused or len(a.signaled) == 2):
                 a.finish_handshake()
                 diag = j["diagnostics"]
-                if msg.get("remote_mapping") in ("stable", "varies"):
+                if a.pair and type(msg.get("streams")) is int and 1 <= msg["streams"] <= 4:
+                    diag["streams"] = msg["streams"]
+                if other in diag and msg.get("remote_mapping") in ("stable", "varies"):
                     diag[other]["mapping"] = msg["remote_mapping"]
                 rtt = msg.get("rtt_ms")
                 if type(rtt) is int and 0 <= rtt <= 60000:
@@ -544,6 +625,8 @@ class TransferJobs:
                     self.failed(j, reason)
             elif role == "target" and op in ("progress", "done"):
                 a.finish_handshake()
+                if a.data_start is None:
+                    a.data_start = time.monotonic()
                 for k in (
                     "bytes",
                     "total",
@@ -553,12 +636,18 @@ class TransferJobs:
                     "files",
                     "resumed_bytes",
                     "skipped",
+                    "wire_bytes",
+                    "delta_bytes",
+                    "batches",
                 ):
                     if type(msg.get(k)) is int and 0 <= msg[k] < 2**63:
                         j[k] = msg[k]
                 if a.mode == "direct" and msg.get("route") in ("p2p", "p2p-lan", "p2p-ipv6"):
                     j["route"] = msg["route"]
                 if op == "done":
+                    if a.pair and isinstance(msg.get("sample"), dict):
+                        a.sample(msg["sample"])
+                    a.complete_stats()
                     self.save(j, state="completed", verified=True, speed_bps=0)
                 else:
                     self.save(j)

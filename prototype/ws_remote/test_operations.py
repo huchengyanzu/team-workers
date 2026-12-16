@@ -39,6 +39,15 @@ class Operations(unittest.IsolatedAsyncioTestCase):
         ws = await server.ws_serve(self.hub.device_handler, "127.0.0.1", 0)
         self.addAsyncCleanup(ws.wait_closed)
         self.addCleanup(ws.close)
+        devices = []
+
+        async def join_devices():
+            # Wait for each device to release its pooled transports after the
+            # test WebSocket closes, before IsolatedAsyncioTestCase tears down.
+            ws.close()
+            await asyncio.wait_for(asyncio.gather(*devices), timeout=10)
+
+        self.addAsyncCleanup(join_devices)
         for label in ("alpha", "beta"):
             did, key = self.hub.create_device(label, "test", 1)
             state = device.DeviceState(config={
@@ -47,6 +56,7 @@ class Operations(unittest.IsolatedAsyncioTestCase):
                 "allowlist": ["echo", "sleep", "false"],
             })
             task = asyncio.create_task(device.run(state, once=True))
+            devices.append(task)
             for _ in range(150):
                 if task.done():
                     await task

@@ -2,6 +2,8 @@
 
 English · [简体中文](README.md)
 
+In 0.8.0, [device transfers](docs/transfers.md) reuse direct connections, batch small files and send changed blocks on overwrite. The task center shows payload size, locally reused bytes and connection quality.
+
 With 0.7.1, set `TW_STUN_URL=stun:stun.example.com:3478` on the Hub using your own STUN hostname. The Hub supplies it to both devices for direct transfers. Expand a transfer in the task center to inspect mappings, handshake time and relay fallback reasons.
 
 Version 0.7.0 adds device-to-device file jobs. Run `transfer company:D:/project/ home:D:/project/` after installing the CLI. Both paths refer to registered devices. The CLI returns a job ID and can exit immediately. The devices try a direct connection and fall back to an encrypted Hub relay. Open the task center to track progress, pause, resume or cancel. Both devices and the Hub need the new protocol. Existing upload and download commands remain available.

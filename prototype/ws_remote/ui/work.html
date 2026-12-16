@@ -563,6 +563,13 @@ function drawNetwork(details,j) {
     (j.fallback==='direct connection failed: TimeoutError'?'直连握手超时':j.fallback);
   const timing=Number.isInteger(d.handshake_ms)?' · 直连耗时 '+d.handshake_ms+' ms':'';
   const lines=[];
+  const measures=[];
+  if (d.reused===true) measures.push('已复用直连');
+  if (Number.isInteger(d.streams)) measures.push(d.streams+' 条数据流');
+  if (Number.isInteger(d.first_payload_ms)) measures.push('发送首块 '+d.first_payload_ms+' ms');
+  if (Number.isInteger(d.goodput_bps)) measures.push('平均有效速率 '+quantity(d.goodput_bps)+'/s');
+  if (Number.isInteger(d.retransmit_ppm)) measures.push('数据重传率 '+(d.retransmit_ppm/10000).toFixed(2)+'%');
+  if (measures.length) lines.push(measures.join(' · '));
   for (const [role,label] of [['source','发送端'],['target','接收端']]) {
     const info=d[role] && candidateSummary(d[role]);
     if (info) lines.push(label+' · '+info);
@@ -596,6 +603,12 @@ function drawFiles(items) {
     details.ontoggle=()=>details.open?openFiles.add(j.id):openFiles.delete(j.id);
     details.append(node('summary','','传输详情'),node('small','mono',j.id+' · '+stamp(j.updated)),
       node('small','', '文件 '+(j.files||0)+' · 跳过 '+(j.skipped||0)+' · 续传 '+quantity(j.resumed_bytes)+' · 中转流量 '+quantity(j.relay_bytes)+' · 分块 '+quantity(j.chunk_size)+' · 并发 '+(j.window||0)));
+    if (Number.isInteger(j.wire_bytes)) {
+      const bytes=['本轮数据载荷 '+quantity(j.wire_bytes)];
+      if (j.delta_bytes) bytes.push('复用目标文件 '+quantity(j.delta_bytes));
+      if (j.batches) bytes.push('小文件批次 '+j.batches);
+      details.append(node('small','',bytes.join(' · ')));
+    }
     drawNetwork(details,j);
     block.append(details);
     if (j.error || j.cleanup_error) block.append(node('small','error',j.cleanup_error||j.error));

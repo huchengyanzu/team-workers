@@ -78,6 +78,13 @@ def summary(job):
         parts.append(f"{job.get('bytes', 0)}/{job['total']} B")
     if job.get("speed_bps"):
         parts.append(f"{job['speed_bps']:.0f} B/s")
+    diag = job.get("diagnostics") or {}
+    if diag.get("reused"):
+        parts.append("已复用直连")
+    if job.get("delta_bytes"):
+        parts.append(f"复用目标文件 {job['delta_bytes']} B")
+    if job.get("batches"):
+        parts.append(f"小文件批次 {job['batches']}")
     if job.get("verified"):
         parts.append("校验通过")
     if job.get("cleanup_pending"):

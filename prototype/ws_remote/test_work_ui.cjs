@@ -84,6 +84,10 @@ const mock = {
   assert.match(fileText({route:'p2p',diagnostics:{source,handshake_ms:0}}),/IPv4 P2P 直连.*直连耗时 0 ms/);
   assert.match(fileText({route:'p2p-ipv6',diagnostics:{target}}),/IPv6 直连.*接收端/);
   assert.match(fileText({route:'p2p-lan'}),/局域网直连/);
+  const warm=fileText({route:'p2p',wire_bytes:65536,delta_bytes:65536,batches:2,
+    diagnostics:{reused:true,streams:2,first_payload_ms:18,goodput_bps:65536,retransmit_ppm:2500}});
+  assert.match(warm,/本轮数据载荷 64.0 KiB.*复用目标文件 64.0 KiB.*小文件批次 2/);
+  assert.match(warm,/已复用直连.*2 条数据流.*发送首块 18 ms.*平均有效速率 64.0 KiB.*数据重传率 0.25%/);
   assert.doesNotMatch(fileText({route:'direct',diagnostics:{source:{srflx:'invalid'},reason:'unexpected'}}),/invalid|unexpected|undefined/);
   assert.equal($('devices').children.length,2);
   assert.equal($('devices').children[0].children[1].textContent,devices[0].display_name);

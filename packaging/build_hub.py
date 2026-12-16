@@ -5,7 +5,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "prototype" / "ws_remote"
-MODULES = ("server", "transfer_jobs", "plans", "windesk_protocol", "workflows", "recipes", "tw_version", "user_store", "mailer", "security")
+MODULES = ("server", "transfer_jobs", "transfer_paths", "plans", "windesk_protocol", "workflows", "recipes", "tw_version", "user_store", "mailer", "security")
 ASSETS = ("admin.html", "work.html", "login.html", "theme.css", "favicon.png")
 WINDOWS = ("windows-setup.ps1", "windows-launch.ps1", "windows-assist.ps1")
 

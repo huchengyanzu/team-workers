@@ -15,6 +15,10 @@ class Jobs(unittest.IsolatedAsyncioTestCase):
     cli = ops.Operations.cli
 
     async def asyncSetUp(self):
+        # On Windows, Proactor traceback collection on every UDP packet can
+        # exhaust the integration-test deadline even on loopback.
+        if os.name == "nt":
+            asyncio.get_running_loop().set_debug(False)
         await ops.Operations.asyncSetUp(self)
         self.jobs = self.hub.file_jobs
         self.addAsyncCleanup(self.hub.workflows.close)

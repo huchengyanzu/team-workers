@@ -39,6 +39,15 @@ class TransferCLI(unittest.TestCase):
         return json.loads(out.getvalue()) if not code else err.getvalue()
 
     @unittest.skipIf(os.name == "nt", "POSIX launcher")
+    def test_summary_explains_reuse_and_batches_without_extra_requests(self):
+        summary = cli._load_sibling("transfer_cli").summary
+        self.assertEqual(summary(self.job), "tx-demo  queued")
+        self.job.update(diagnostics={"reused": True}, delta_bytes=65536, batches=2)
+        line = summary(self.job)
+        for label in ("已复用直连", "复用目标文件 65536 B", "小文件批次 2"):
+            self.assertIn(label, line)
+        self.request.assert_not_called()
+
     def test_launcher_on_path(self):
         result = subprocess.run(
             ["transfer", "--help"],

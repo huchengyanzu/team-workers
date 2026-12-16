@@ -1,20 +1,22 @@
 """Bounded streaming over an authenticated device pair, local queue, or encrypted Hub relay."""
 
 import asyncio
-from collections import deque
 import errno
 import hashlib
 import json
+import math
 import struct
 import time
 import zlib
+from collections import deque
 
-from transfer_files import Source, Destination
 import peer_transport
+import transfer_batch
+from transfer_files import Destination, Source
 
 
 def capabilities():
-    return {"file_jobs": 1, "file_p2p": peer_transport.available()}
+    return {"file_jobs": 1, "file_protocol": 2, "file_p2p": peer_transport.available()}
 
 
 async def io(fn, *args):
@@ -36,13 +38,16 @@ class Pipe:
 
     def __init__(self, link):
         self.link = link
+        self.first_payload = None
 
     async def send(self, op, data=b"", **fields):
+        if op == "data" and self.first_payload is None:
+            self.first_payload = time.monotonic()
         head = json.dumps(dict(op=op, **fields), separators=(",", ":")).encode()
         if len(head) > 65535:
             raise ValueError("file metadata too large")
         try:
-            await asyncio.wait_for(self.link.send(struct.pack(">H", len(head)) + head + data), 60)
+            await peer_transport.timed(self.link.send(struct.pack(">H", len(head)) + head + data), 60)
         except Exception as exc:
             raise NetworkError("link write failed") from exc
 
@@ -70,7 +75,7 @@ class Pipe:
 
     async def _frame(self):
         try:
-            frame = await asyncio.wait_for(self.link.recv(), 90)
+            frame = await peer_transport.timed(self.link.recv(), 90)
         except Exception as exc:
             raise NetworkError("link read interrupted") from exc
         n = int.from_bytes(frame[:2], "big") + 2
@@ -93,16 +98,19 @@ class Relay:
 
     @classmethod
     async def create(cls, job):
-        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric.x25519 import (
+            X25519PrivateKey,
+            X25519PublicKey,
+        )
         from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
         from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-        from cryptography.hazmat.primitives import hashes
 
         self = cls()
         self.job = job
         private = X25519PrivateKey.generate()
         await job.signal({"key": private.public_key().public_bytes_raw().hex()})
-        public = bytes.fromhex((await asyncio.wait_for(job.signals.get(), 15))["key"])
+        public = bytes.fromhex((await peer_transport.timed(job.signals.get(), 15))["key"])
         shared = private.exchange(X25519PublicKey.from_public_bytes(public))
         key = HKDF(algorithm=hashes.SHA256(), length=64, salt=job.token, info=b"tw-file-1").derive(
             shared
@@ -150,12 +158,21 @@ def unpack(meta, data):
 class Window:
     """Keep a bounded number of blocks in flight. Back off when ACK latency grows."""
 
-    def __init__(self, route, limit):
+    def __init__(self, route, limit, *, stats=None):
         self.maximum = 524288 if route == "relay" else 1048576
         self.chunk = 65536
         self.count = 3
         self.pending = deque()
-        self.baseline = None
+        self.rtt = min(2, max(.001, ((stats or {}).get("rtt_ms") or 0) / 1000))
+        self.low_delay = route.startswith('p2p') and self.rtt <= 0.010
+        self.rate = 0
+        self.last_ack = None
+        self.sent_bytes = 0
+        self.acked_bytes = 0
+        self.next_update = 0
+        self.budget = 8 * 1024**2
+        if limit:
+            self.chunk = min(self.chunk, max(1, limit // 4))
         self.limit = limit
         self.next_send = 0.0
 
@@ -164,7 +181,8 @@ class Window:
             await asyncio.sleep(max(0, self.next_send - time.monotonic()))
             self.next_send = max(self.next_send, time.monotonic()) + len(data) / self.limit
         payload, sha, compressed = await io(pack, data)
-        self.pending.append((offset + len(data), time.monotonic()))
+        self.sent_bytes += len(data)
+        self.pending.append((offset + len(data), time.monotonic(), len(data)))
         await pipe.send(
             "data",
             payload,
@@ -177,21 +195,49 @@ class Window:
 
     async def ack(self, pipe):
         response, _ = await pipe.recv("ack")
-        end, start = self.pending.popleft()
+        end, start, size = self.pending.popleft()
         if response["offset"] != end:
             raise NetworkError("invalid acknowledgement")
-        elapsed = time.monotonic() - start
-        self.baseline = elapsed if self.baseline is None else self.baseline * 0.875 + elapsed * 0.125
-        if elapsed > max(0.8, self.baseline * 2):
-            self.count = max(2, self.count // 2)
+        self.observe(size, start, time.monotonic())
+
+    def observe(self, size, start, now):
+        # Sample delivered bytes per ACK interval, not block size divided by
+        # its full time in the queue. Change the window only once per flight.
+        elapsed = max(now - start, .0001)
+        interval = max(.0001, now - max(start, self.last_ack or start))
+        self.last_ack = now
+        self.acked_bytes += size
+        rate = min(size / interval, self.limit or 1e10)
+        self.rate = .8 * self.rate + .2 * rate if self.rate else rate
+        if self.acked_bytes < self.next_update:
+            return
+        self.next_update = self.sent_bytes
+        # Large queues on short direct links inflate SCTP RTT and the cost of
+        # scanning unacknowledged packets. Keep only a short delivery interval
+        # queued there and use the larger budget on longer paths.
+        desired = self.rate * (.014 if self.low_delay else .04)
+        if elapsed > max(.75, 4 * self.rtt + .4):
             self.chunk = max(32768, self.chunk // 2)
-        elif elapsed < 0.5:
-            self.count = min(8, self.count + 1)
-            self.chunk = min(self.maximum, self.chunk * 2)
+            self.count = max(2, self.count // 2)
+        else:
+            if desired > self.chunk * 1.4:
+                self.chunk = min(self.maximum, self.chunk * 2)
+            elif desired < self.chunk * .45:
+                self.chunk = max(32768, self.chunk // 2)
+            target = (1 if self.low_delay else 2) + math.ceil(2 * self.rate * self.rtt / self.chunk)
+            self.count = min(self.count + 2, max(self.count - 1, target))
+        if self.limit:
+            self.chunk = min(self.chunk, max(1, self.limit // 4))
+        self.count = min(self.count, 10, self.budget // self.chunk)
 
 
 class Job:
     def __init__(self, endpoint, msg):
+        self.started = time.monotonic()
+        self.pool = endpoint.pool
+        self.v2 = msg.get("protocol") == 2
+        self.keep = self.reuse = False
+        self.link = None
         self.ws = endpoint.ws
         self.files = endpoint.files
         self.policy = endpoint.policy
@@ -208,6 +254,12 @@ class Job:
 
     async def report(self, op, **fields):
         await self.ws.send(json.dumps(dict(type="xfer", op=op, attempt=self.token.hex(), **fields)))
+
+    def metrics(self, pipe):
+        sample = self.link.sample() if self.mode == "direct" else {}
+        if pipe.first_payload is not None:
+            sample["first_payload_ms"] = round((pipe.first_payload - self.started) * 1000)
+        return sample
 
     async def signal(self, data):
         await self.report("signal", signal=data, stun="configured" if self.stun else "off")
@@ -228,6 +280,8 @@ class Job:
                 raise PermissionError(verdict.get("reason", "policy denied"))
 
     async def source(self, pipe):
+        if self.v2:
+            return await transfer_batch.source(self, pipe)
         src = Source(self.files, self.args["source"])
         if self.mode == "local":
             target = self.destination().path
@@ -277,6 +331,8 @@ class Job:
         return Destination(self.files, self.args["target"], self.id, self.args["overwrite"])
 
     async def target(self, pipe):
+        if self.v2:
+            return await transfer_batch.target(self, pipe)
         dst = self.destination()
         header, _ = await pipe.recv("manifest")
         stats = dict(
@@ -364,8 +420,17 @@ class Job:
                 await io(self.destination().cleanup)
                 await self.report("clean")
                 return
-            await self.report("ready")
-            await asyncio.wait_for(self.go.wait(), 30)
+            paired = self.mode == "direct" and self.v2
+            if paired and self.args.get("reuse_id"):
+                link = self.pool.reserve(self.args["pair_id"], self.args["reuse_id"])
+                if link:
+                    try:
+                        link.activate(self.token.hex())
+                    except ConnectionError:
+                        await link.close()
+                        link = None
+            await self.report("ready", reserved=link is not None)
+            await peer_transport.timed(self.go.wait(), 30)
             if self.mode == "local":
                 a, b = asyncio.Queue(12), asyncio.Queue(12)
                 source = asyncio.create_task(self.source(Pipe(Local(a, b))))
@@ -380,9 +445,19 @@ class Job:
                 return
             try:
                 if self.mode == "direct":
-                    link = await peer_transport.connect(
-                        self.sender, self.signal, self.signals.get, timeout=8, stun_server=self.stun
-                    )
+                    if not self.reuse:
+                        if link:
+                            await link.close()
+                            link = None
+                        link = await peer_transport.connect(
+                            self.sender, self.signal, self.signals.get, timeout=8, stun_server=self.stun,
+                            tunnel_id=self.token.hex() if paired else None,
+                            streams=self.args.get("streams", 1) if paired else 1,
+                            preferred=self.args.get("preferred") if paired else None,
+                        )
+                    elif link is None or not link.healthy:
+                        raise ConnectionError("reserved connection expired")
+                    self.link = link
                 elif self.mode == "relay":
                     link = await Relay.create(self)
                 else:
@@ -392,6 +467,10 @@ class Job:
             if self.mode == "direct":
                 await self.report("connected", **link.stats)
             await (self.source if self.sender else self.target)(Pipe(link))
+            # Hold a completed receiver until the Hub has acknowledged verified
+            # completion. Both sides are released by the same stop decision.
+            if paired:
+                await peer_transport.timed(asyncio.Future(), 30)
         except Exception as exc:
             await self.report(
                 "error",
@@ -403,7 +482,10 @@ class Job:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
             if link is not None:
-                await link.close()
+                if self.keep and self.v2 and self.mode == "direct":
+                    await self.pool.release(self.args["pair_id"], link)
+                else:
+                    await link.close()
 
 
 class Endpoint:
@@ -414,10 +496,12 @@ class Endpoint:
         self.files = files
         self.policy = policy
         self.jobs = {}
+        self.pool = peer_transport.Pool()
 
-    async def stop(self, token):
+    async def stop(self, token, *, keep=False):
         job = self.jobs.pop(token, None)
         if job:
+            job.keep = keep
             if not job.task.done():
                 job.task.cancel()
             await asyncio.gather(job.task, return_exceptions=True)
@@ -438,12 +522,14 @@ class Endpoint:
             self.jobs[token] = job
             job.task = asyncio.create_task(job.run())
         elif op == "stop":
-            await self.stop(token)
+            await self.stop(token, keep=msg.get("keep") is True)
         elif job := self.jobs.get(token):
             if op == "go":
+                job.reuse = msg.get("reuse") is True
                 job.go.set()
             if op == "signal" and not job.signals.full():
                 job.signals.put_nowait(msg["signal"])
 
     async def close(self):
         await asyncio.gather(*(self.stop(t) for t in list(self.jobs)))
+        await self.pool.close()

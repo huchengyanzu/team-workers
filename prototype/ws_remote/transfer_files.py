@@ -20,6 +20,9 @@ from transfer import (
 )
 
 MAX_BLOCK = 1024 * 1024
+# Compare fixed-offset pages. At most 32 KiB of signatures per 64 MiB page.
+DELTA_BLOCK = 64 * 1024
+DELTA_PAGE = 1024 * DELTA_BLOCK
 EMPTY = hashlib.sha256(b"").hexdigest()
 
 
@@ -38,6 +41,17 @@ def _root(files, name):
     path = _project_root(files, name, allow_file=True)
     check_name(path.name)
     return path
+
+
+def _fingerprints(stream, offset, size):
+    """Read one bounded page. A short final source block is matched by length."""
+    stream.seek(offset)
+    remaining = min(DELTA_PAGE, size - offset)
+    while remaining:
+        length = min(DELTA_BLOCK, remaining)
+        data = stream.read(length)
+        yield hashlib.sha256(data).digest() if len(data) == length else None
+        remaining -= length
 
 
 class _Endpoint:
@@ -95,7 +109,10 @@ class Source(_Endpoint):
         return stream
 
     def read(self, entry, offset, length):
-        if not 0 < _integer(length, "length") <= MAX_BLOCK or _integer(offset, "offset") > entry["size"]:
+        if (
+            not 0 < _integer(length, "length") <= MAX_BLOCK
+            or _integer(offset, "offset") > entry["size"]
+        ):
             raise ValueError("invalid read range")
         with self._open(entry) as stream:
             stream.seek(offset)
@@ -103,6 +120,16 @@ class Source(_Endpoint):
             if _version_tag(os.fstat(stream.fileno())) != entry["version"]:
                 raise ValueError("source changed during read")
             return data
+
+    def signatures(self, entry, offset):
+        if _integer(offset, "offset") >= entry["size"]:
+            raise ValueError("invalid signature offset")
+        with self._open(entry) as stream:
+            page = list(_fingerprints(stream, offset, entry["size"]))
+        self.verify(entry)
+        if None in page:
+            raise ValueError("source truncated")
+        return b"".join(page)
 
     def prefix(self, entry, length):
         if _integer(length, "length") > entry["size"]:
@@ -190,6 +217,54 @@ class Destination(_Endpoint):
             raise ValueError("file transfer not started")
         path = self._file(entry)
         return path, self._part(entry["relative"])
+
+    def has_basis(self):
+        return self.overwrite and self._active is not None and self._active[1] is not None
+
+    def _basis(self, path):
+        if not self.has_basis() or _existing(path) != self._active[1]:
+            raise ValueError("destination changed during transfer")
+        stream = path.open("rb")
+        if _version_tag(os.fstat(stream.fileno())) != self._active[1]:
+            stream.close()
+            raise ValueError("destination changed during transfer")
+        return stream
+
+    def matches(self, entry, offset, signatures):
+        """Return only equality bits, never content or hashes of the old destination."""
+        path, _ = self._staged(entry)
+        length = min(DELTA_PAGE, entry["size"] - _integer(offset, "offset"))
+        count = (length + DELTA_BLOCK - 1) // DELTA_BLOCK
+        if length <= 0 or len(signatures) != count * 32:
+            raise ValueError("invalid signature page")
+        with self._basis(path) as stream:
+            return bytes(
+                old == signatures[i * 32 : (i + 1) * 32]
+                for i, old in enumerate(_fingerprints(stream, offset, entry["size"]))
+            )
+
+    def reuse(self, entry, offset, length):
+        """Copy an equal span from the original file into the contiguous, resumable part."""
+        path, part = self._staged(entry)
+        if not 0 < _integer(length, "length") <= DELTA_PAGE or (
+            _integer(offset, "offset") + length > entry["size"]
+        ):
+            raise ValueError("invalid reuse range")
+        with (
+            _locks[hash(path) % len(_locks)],
+            self._basis(path) as old,
+            _open_part(part) as f,
+        ):
+            if f.seek(0, os.SEEK_END) != offset:
+                raise ValueError("unexpected offset")
+            old.seek(offset)
+            while length:
+                block = old.read(min(length, MAX_BLOCK))
+                if not block:
+                    raise ValueError("destination truncated")
+                f.write(block)
+                length -= len(block)
+            return f.tell()
 
     def reset(self, entry):
         path, part = self._staged(entry)

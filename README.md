@@ -2,6 +2,8 @@
 
 [English](README_EN.md) · 简体中文
 
+0.8.0 的[设备间传输](docs/transfers.md)可复用直连、合并小文件，并在覆盖时只发送变化的块。任务中心显示数据载荷、复用量和链路质量。
+
 0.7.1 支持由 Hub 统一下发[私服 STUN 配置](docs/transfers.md)，在任务中心查看公网映射、直连耗时和中转原因。
 
 0.7.0 新增[设备间传输](docs/transfers.md)。用一行 `transfer company:D:/项目/ home:D:/项目/` 提交后台任务。两台设备优先直连，无法建联时自动切换到 Hub 中转。进度、暂停、恢复和取消都在任务中心。

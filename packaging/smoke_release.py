@@ -228,6 +228,16 @@ async def smoke(binary, archive, root, *, session_zero=False):
                     if (mode == "direct") != (done["relay_bytes"] == 0):
                         raise RuntimeError("Unexpected route")
                     print("PASS packaged transfer", done["route"], done["bytes"], done["relay_bytes"],flush=True)
+                # Modify one byte without shifting the rest of the file.
+                changed = bytes([data[0] ^ 1]) + data[1:]
+                (root / "binary fixture").write_bytes(changed)
+                updates = await command("transfer", "--route", "direct", "--overwrite",
+                                        did + ":binary fixture", peer_id + ":direct")
+                done = await command("transfer", "wait", updates["transfers"][0]["id"], "--timeout", "50")
+                if (not done["verified"] or (root / "direct").read_bytes() != changed or
+                        done["wire_bytes"] != 65536 or done["delta_bytes"] != len(data) - 65536):
+                    raise RuntimeError("Packaged delta transfer failed")
+                print("PASS packaged delta", done["wire_bytes"], done["diagnostics"], flush=True)
             finally:
                 if peer_id in hub.conns:
                     await hub.conns[peer_id].ws.close()
