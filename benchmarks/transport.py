@@ -110,18 +110,12 @@ def summarize(rows):
     }
 
 
-def native_runner(directory, payload):
+def prepare_fixture(directory, payload, *, export_der=False):
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives.serialization import pkcs12
 
-    binary = directory / "native"
-    subprocess.run(
-        ["swiftc", "-O", str(HERE / "native_transport.swift"), "-o", str(binary)],
-        check=True,
-        timeout=120,
-    )
     sample = directory / "sample"
     sample.write_bytes(payload)
     key = ec.generate_private_key(ec.SECP256R1())
@@ -146,6 +140,35 @@ def native_runner(directory, payload):
             b"localhost", key, cert, None, serialization.BestAvailableEncryption(b"loopback")
         )
     )
+
+    if export_der:
+        (directory / "cert.der").write_bytes(cert.public_bytes(serialization.Encoding.DER))
+        with (directory / "key.der").open("xb") as f:
+            if os.name == "posix":
+                os.fchmod(f.fileno(), 0o600)
+            f.write(
+                key.private_bytes(
+                    serialization.Encoding.DER,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
+            )
+    return sample, identity
+
+
+def build_swift(directory):
+    binary = directory / "native"
+    subprocess.run(
+        ["swiftc", "-O", str(HERE / "native_transport.swift"), "-o", str(binary)],
+        check=True,
+        timeout=120,
+    )
+    return binary
+
+
+def native_runner(directory, payload):
+    binary = build_swift(directory)
+    sample, identity = prepare_fixture(directory, payload)
 
     def run(mode):
         with tempfile.TemporaryDirectory(dir=directory) as work:

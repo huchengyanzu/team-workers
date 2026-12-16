@@ -198,9 +198,13 @@ final class Trial {
         if let file = destination {
             try! file.seek(toOffset: 0)
             var digest = SHA256()
-            while let block = try! file.read(upToCount: chunk), !block.isEmpty {
+            // Drain Foundation's autoreleased buffers on each iteration,
+            // rather than retaining a second copy of the file until exit.
+            while autoreleasepool(invoking: { () -> Bool in
+                guard let block = try! file.read(upToCount: chunk), !block.isEmpty else { return false }
                 digest.update(data: block)
-            }
+                return true
+            }) {}
             hash = digest.finalize()
         } else {
             hash = SHA256.hash(data: output)

@@ -2,6 +2,8 @@
 
 在同一台电脑上比较 WebRTC、TCP 和 QUIC 的传输成本。`transport.py` 仅使用 `127.0.0.1` 和临时端口，不访问 Hub、STUN 或已配对的设备。另用 `packaging/bench_transfer.py` 启动临时 Hub 和两个测试客户端，测量完整文件任务。公网带宽、延迟和丢包的影响需要在实际设备上另测。
 
+[苹果原生 QUIC、Go、Rust 的文件传输对比](QUIC.md)包含 macOS 和 Windows 实测数据、选型建议及复测命令。
+
 ## 运行
 
 在仓库根目录使用已安装 `requirements-p2p.txt` 的 Python 3.11+ 环境。原生对照组要求 macOS 15 以上以及包含 Network.framework 的 Swift 工具链。程序把编译产物和每次新建的测试证书放在临时目录中，客户端仅接受这枚证书。测试身份仅导入内存。
