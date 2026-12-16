@@ -80,6 +80,30 @@ class PeerTransportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             peer._servers()
 
+    def test_hub_default_and_explicit_local_override(self):
+        os.environ.pop("TW_STUN_URL")
+        host = "stun:example.invalid:3478"
+        self.assertEqual(peer.stun_url(host), host)
+        for value in [None, {}, "stun:", "turn:a", "stun:a:0", "stun:a:65536", "stun:user@host"]:
+            self.assertEqual(peer.stun_url(value), "")
+        os.environ["TW_STUN_URL"] = ""
+        self.assertFalse(peer.stun_url(host))
+        os.environ["TW_STUN_URL"] = "stun:localhost:1234"
+        self.assertEqual(peer.stun_url(host), "stun:localhost:1234")
+
+    def test_route_reports_mapping_and_latency_without_addresses(self):
+        pc = Mock()
+        conn = pc.sctp.transport.transport._connection
+        pair = Mock(selected=True, current_round_trip_time=0.014)
+        pair.local_candidate.host = "10.0.0.1"
+        pair.remote_candidate = Mock(host="8.8.8.8", port=1234, type="prflx")
+        conn.get_statistics.return_value = [pair]
+        for port, expected in [(1234, "stable"), (1235, "varies")]:
+            conn.remote_candidates = [Mock(host="8.8.8.8", port=port, type="srflx")]
+            stats = {}
+            self.assertEqual(peer._route(pc, stats), "p2p")
+            self.assertEqual(stats, dict(remote_mapping=expected, rtt_ms=14))
+
     async def test_local_stun_is_only_used_for_gathering(self):
         from aioice import stun
 

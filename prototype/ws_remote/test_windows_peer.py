@@ -22,8 +22,11 @@ class WindowsPeerTests(unittest.IsolatedAsyncioTestCase):
         server = await asyncio.start_server(accept, "127.0.0.1", 0)
         self.addAsyncCleanup(server.wait_closed)
         self.addCleanup(server.close)
+        # A Windows venv executable is a redirector with its own PID.
+        # Use the underlying interpreter as the simulated single-file app.
+        binary = getattr(sys, "_base_executable", sys.executable)
         child = await asyncio.create_subprocess_exec(
-            sys.executable,
+            binary,
             "-I",
             "-c",
             "import socket,sys; s=socket.create_connection(('127.0.0.1', int(sys.argv[1])), 10); s.recv(1)",
@@ -38,7 +41,10 @@ class WindowsPeerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ds.win_tcp_owner_pid(own, peer), child.pid)
             self.assertEqual(ds.win_tcp_owner_pid(peer, own), ds.os.getpid())
             session = ds.execution_context()["session_id"]
-            with patch.object(sys, "frozen", True, create=True):
+            with (
+                patch.object(sys, "frozen", True, create=True),
+                patch.object(sys, "executable", binary),
+            ):
                 self.assertEqual(ds.peer_session(writer, background=session == 0), session)
                 self.assertIsNone(ds.peer_session(writer, background=session != 0))
         finally:

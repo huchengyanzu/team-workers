@@ -1,3 +1,3 @@
 """Single version for the Hub, desktop clients, and packaged app."""
-VERSION = "0.7.0"
-BUILD_NUMBER = 10
+VERSION = "0.7.1"
+BUILD_NUMBER = 11

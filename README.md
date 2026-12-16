@@ -2,6 +2,8 @@
 
 [English](README_EN.md) · 简体中文
 
+0.7.1 支持由 Hub 统一下发[私服 STUN 配置](docs/transfers.md)，在任务中心查看公网映射、直连耗时和中转原因。
+
 0.7.0 新增[设备间传输](docs/transfers.md)。用一行 `transfer company:D:/项目/ home:D:/项目/` 提交后台任务。两台设备优先直连，无法建联时自动切换到 Hub 中转。进度、暂停、恢复和取消都在任务中心。
 
 0.6.0 的 Windows x64 程序内置自包含的 .NET 10 桌面助手。Windows x64、macOS Apple Silicon 和 Linux x86_64（glibc）的发行包均包含[离线脚本环境](packaging/README.md#内置脚本环境)，提供 Python、pip、venv、Node.js、npm 和 npx。三端 CLI 可查询已启用的解释器，按目标系统和脚本扩展名选择运行方式，同步和后台任务共用参数处理。参见[跨平台脚本](skill/device-remote/README.md#跨平台脚本)。

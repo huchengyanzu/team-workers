@@ -200,6 +200,7 @@ class Job:
         self.id = msg["id"]
         self.sender = msg["role"] == "source"
         self.mode = msg["mode"]
+        self.stun = peer_transport.stun_url(msg.get("stun_url", ""))
         self.signals = asyncio.Queue(8)
         self.frames = asyncio.Queue(12)
         self.go = asyncio.Event()
@@ -209,7 +210,7 @@ class Job:
         await self.ws.send(json.dumps(dict(type="xfer", op=op, attempt=self.token.hex(), **fields)))
 
     async def signal(self, data):
-        await self.report("signal", signal=data)
+        await self.report("signal", signal=data, stun="configured" if self.stun else "off")
 
     def authorize(self):
         if self.policy is None:
@@ -380,7 +381,7 @@ class Job:
             try:
                 if self.mode == "direct":
                     link = await peer_transport.connect(
-                        self.sender, self.signal, self.signals.get, timeout=8
+                        self.sender, self.signal, self.signals.get, timeout=8, stun_server=self.stun
                     )
                 elif self.mode == "relay":
                     link = await Relay.create(self)
@@ -388,6 +389,8 @@ class Job:
                     raise ValueError("unknown transport")
             except Exception as exc:
                 raise NetworkError(f"{self.mode} connection failed: {type(exc).__name__}") from exc
+            if self.mode == "direct":
+                await self.report("connected", **link.stats)
             await (self.source if self.sender else self.target)(Pipe(link))
         except Exception as exc:
             await self.report(

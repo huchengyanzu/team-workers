@@ -4,8 +4,11 @@ import asyncio
 from contextlib import closing
 from dataclasses import dataclass, field
 import hashlib
+import ipaddress
 import json
 import logging
+import os
+import re
 import secrets
 import sqlite3
 import time
@@ -45,6 +48,59 @@ def public(job):
     return {k: v for k, v in job.items() if not k.startswith("_")}
 
 
+def stun_url():
+    """Only a deployment-supplied STUN endpoint may be advertised to peers."""
+    url = os.environ.get("TW_STUN_URL", "").strip()
+    match = re.fullmatch(r"stun:[a-zA-Z0-9.-]{1,253}(?::([0-9]{1,5}))?", url)
+    return url if match and 0 < int(match[1] or 3478) <= 65535 else None
+
+
+def candidate_stats(msg):
+    """Summarize the UDP candidates in memory. Never persist addresses or SDP."""
+    stats = dict(host4=0, global6=0, local6=0, srflx=0, stun="unknown", mapping="unknown")
+    if msg.get("stun") in ("configured", "off"):
+        stats["stun"] = msg["stun"]
+    sdp = msg["signal"].get("sdp")
+    mappings = set()
+    for line in sdp.splitlines() if isinstance(sdp, str) else ():
+        if not line.startswith("a=candidate:"):
+            continue
+        c = line.split()
+        if len(c) < 8 or c[2].lower() != "udp" or c[6] != "typ":
+            continue
+        try:
+            ip = ipaddress.ip_address(c[4])
+            port = int(c[5])
+            if not 0 < port <= 65535:
+                continue
+            if c[7] == "host":
+                key = "host4" if ip.version == 4 else "global6" if ip.is_global else "local6"
+                stats[key] += 1
+            elif c[7] == "srflx" and ip.version == 4:
+                stats["srflx"] += 1
+                attrs = dict(zip(c[8::2], c[9::2]))
+                related = ipaddress.ip_address(attrs.get("raddr", ""))
+                original = int(attrs.get("rport", "0"))
+                if related.is_unspecified or not 0 < original <= 65535:
+                    continue
+                if original != port:
+                    mappings.add("translated")
+                elif related == ip and ip.is_global:
+                    mappings.add("public")
+                elif related != ip:
+                    mappings.add("port_preserved")
+        except ValueError:
+            # The endpoint owns SDP validation. Diagnostics must not affect forwarding.
+            continue
+    if msg.get("mapping") in ("stable", "varies"):
+        stats["mapping"] = msg["mapping"]
+    elif len(mappings) == 1:
+        stats["mapping"] = mappings.pop()
+    if stats["stun"] == "unknown" and stats["srflx"]:
+        stats["stun"] = "configured"
+    return stats
+
+
 @dataclass
 class Attempt:
     job: dict
@@ -54,6 +110,27 @@ class Attempt:
     last: float = field(default_factory=time.monotonic)
     ready: set = field(default_factory=set)
     signaled: set = field(default_factory=set)
+    handshake_start: float | None = None
+
+    def finish_handshake(self, error=None):
+        if self.mode != "direct":
+            return
+        diag = self.job["diagnostics"]
+        if "handshake_ms" in diag:
+            if error:
+                diag["reason"] = "interrupted"
+            return
+        if self.handshake_start is not None:
+            diag["handshake_ms"] = round((time.monotonic() - self.handshake_start) * 1000)
+        if not error:
+            return
+        if "TimeoutError" not in error:
+            diag["reason"] = "network"
+        elif len(self.signaled) < 2:
+            diag["reason"] = "signal_timeout"
+        else:
+            mapped = sum(bool(diag[r]["srflx"]) for r in self.signaled)
+            diag["reason"] = ("no_mapping", "one_mapping", "ice_timeout")[mapped]
 
     async def send(self, role, op, /, **kw):
         await asyncio.wait_for(
@@ -257,10 +334,13 @@ class TransferJobs:
                         elif action == "pause":
                             self.save(j, state="paused", speed_bps=0)
                         else:
+                            j.pop("fallback", None)
+                            j.pop("diagnostics", None)
                             self.save(
                                 j,
                                 state="queued",
                                 error="",
+                                route=None,
                                 _relay=False,
                                 _retry=0,
                                 _due=0,
@@ -286,6 +366,7 @@ class TransferJobs:
         j = a.job
         if j["state"] != "running":
             return
+        a.finish_handshake(error)
         if a.mode == "direct" and j["requested_route"] == "auto":
             self.save(j, state="queued", _relay=True, speed_bps=0, fallback=error[:200])
         elif j.get("_retry", 0) < 3:
@@ -353,10 +434,12 @@ class TransferJobs:
                 mode = "relay"
             elif all(c.info.get("file_p2p") for c in peers.values()):
                 mode = "direct"
-            elif j["requested_route"] == "direct":
-                self.failed(j, "P2P unavailable")
-                continue
+                j["diagnostics"] = {}
             else:
+                j["diagnostics"] = {"reason": "unavailable"}
+                if j["requested_route"] == "direct":
+                    self.failed(j, "P2P unavailable")
+                    continue
                 mode = "relay"
             if mode == "local":
                 peers.pop("source")
@@ -367,6 +450,7 @@ class TransferJobs:
                     j, state="running", attempts=j["attempts"] + 1, error="", route=mode, speed_bps=0
                 )
             try:
+                stun = stun_url() if mode == "direct" else None
                 for role in peers:
                     await a.send(
                         role,
@@ -378,6 +462,7 @@ class TransferJobs:
                         overwrite=j["overwrite"],
                         limit_bps=j["limit_bps"],
                         ack_risk=j["ack_risk"],
+                        **({"stun_url": stun} if stun else {}),
                     )
             except Exception as exc:
                 if not cleaning:
@@ -429,6 +514,8 @@ class TransferJobs:
                 if role not in a.ready:
                     a.ready.add(role)
                     if len(a.ready) == len(a.peers):
+                        if a.mode == "direct":
+                            a.handshake_start = time.monotonic()
                         for r in a.peers:
                             await a.send(r, "go")
             elif op == "signal" and other in a.peers and isinstance(msg.get("signal"), dict):
@@ -436,7 +523,17 @@ class TransferJobs:
                     self.interrupted(a, "invalid signal")
                     return
                 a.signaled.add(role)
+                if a.mode == "direct":
+                    j["diagnostics"][role] = candidate_stats(msg)
                 await a.send(other, "signal", signal=msg["signal"])
+            elif op == "connected" and a.mode == "direct" and len(a.signaled) == 2:
+                a.finish_handshake()
+                diag = j["diagnostics"]
+                if msg.get("remote_mapping") in ("stable", "varies"):
+                    diag[other]["mapping"] = msg["remote_mapping"]
+                rtt = msg.get("rtt_ms")
+                if type(rtt) is int and 0 <= rtt <= 60000:
+                    diag["rtt_ms"] = min(diag.get("rtt_ms", rtt), rtt)
             elif op == "error":
                 reason = str(msg.get("error", "device failed"))[:400]
                 if msg.get("network"):
@@ -446,6 +543,7 @@ class TransferJobs:
                 else:
                     self.failed(j, reason)
             elif role == "target" and op in ("progress", "done"):
+                a.finish_handshake()
                 for k in (
                     "bytes",
                     "total",

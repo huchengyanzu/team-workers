@@ -8,6 +8,7 @@ command API, and each new link gets a new ICE session and DTLS certificate.
 import asyncio
 import ipaddress
 import os
+import re
 import socket
 import struct
 import sys
@@ -35,13 +36,23 @@ def available():
     return RTCPeerConnection is not None
 
 
-def _servers():
-    # No implicit third-party STUN or TURN service. Without STUN, ICE still
-    # negotiates directly between reachable LAN and IPv6 host candidates.
-    url = os.environ.get("TW_STUN_URL", "").strip()
+def stun_url(default=""):
+    """A local setting (including explicit opt-out) wins over this paired Hub."""
+    url = os.environ.get("TW_STUN_URL", default)
+    if not isinstance(url, str):
+        return ""
+    url = url.strip()
+    match = re.fullmatch(r"stun:([a-zA-Z0-9.-]{1,253})(?::([0-9]{1,5}))?", url)
+    if not match or not 1 <= int(match[2] or 3478) <= 65535:
+        return ""
+    return url
+
+
+def _servers(default=None):
+    url = os.environ.get("TW_STUN_URL", "").strip() if default is None else default
     if not url:
         return []
-    if not url.startswith("stun:"):
+    if not stun_url(url):
         raise ValueError("TW_STUN_URL must be a STUN URI")
     return [RTCIceServer(urls=url)]
 
@@ -89,7 +100,7 @@ def _windows_ipv6(gatherer):
             transport.sendto = partial(_send_ipv6, transport.sendto)
 
 
-def _route(pc):
+def _route(pc, stats):
     # aiortc does not include data-only channels in RTCPeerConnection.getStats.
     # Use the selected ICE pair when available, never report candidate IPs.
     conn = getattr(pc.sctp.transport.transport, "_connection", None)
@@ -97,6 +108,17 @@ def _route(pc):
         if pair.selected:
             local = ipaddress.ip_address(pair.local_candidate.host)
             remote = ipaddress.ip_address(pair.remote_candidate.host)
+            rtt = pair.current_round_trip_time
+            if rtt is not None:
+                stats["rtt_ms"] = round(rtt * 1000)
+            # Compare the mapping advertised by STUN with the actual peer seen
+            # by ICE. Multiple interfaces may have unrelated mappings.
+            if remote.version == 4 and remote.is_global:
+                mappings = {(c.host, c.port) for c in conn.remote_candidates if c.type == "srflx"}
+                if (pair.remote_candidate.host, pair.remote_candidate.port) in mappings:
+                    stats["remote_mapping"] = "stable"
+                elif len(mappings) == 1 and next(iter(mappings))[0] == str(remote):
+                    stats["remote_mapping"] = "varies"
             if remote.version == 6:
                 return "p2p-ipv6"
             if local.is_private and remote.is_private and pair.remote_candidate.type == "host":
@@ -203,19 +225,22 @@ class _Link:
         await asyncio.shield(self._closed)
 
 
-async def connect(initiator: bool, signal_send, signal_recv, *, timeout=8):
+async def connect(initiator: bool, signal_send, signal_recv, *, timeout=8, stun_server=None):
     """Return a duplex link or raise for caller-managed fallback to the Hub."""
     if not available():
         raise ConnectionError("optional WebRTC transport unavailable")
-    pc = RTCPeerConnection(RTCConfiguration(iceServers=_servers()))
+    servers = _servers(stun_server)
+    pc = RTCPeerConnection(RTCConfiguration(iceServers=servers))
     link = _Link(pc)
 
     async def handshake():
-        # Start gathering on both peers at once. With a configured but unreachable
-        # STUN server, two sequential five-second gathers would time out even
-        # when the endpoints can reach each other over the LAN. Let aioice
-        # finish or cancel its STUN probes before closing their UDP sockets.
+        # Both peers gather concurrently. Drain any STUN probes before close.
         gatherer = pc.sctp.transport.transport.iceGatherer
+        # Bound gathering per ICE connection. A single disconnected virtual
+        # adapter must not hold all usable host and mapped candidates for 5 s.
+        conn = gatherer._connection
+        if servers and hasattr(conn, "get_component_candidates"):
+            conn.get_component_candidates = partial(conn.get_component_candidates, timeout=1.25)
         gathering = asyncio.create_task(gatherer.gather())
         try:
             await asyncio.shield(gathering)
@@ -234,7 +259,8 @@ async def connect(initiator: bool, signal_send, signal_recv, *, timeout=8):
             await pc.setRemoteDescription(_description(await signal_recv(), "answer"))
         await link._opened.wait()
         link._check()
-        link.route = _route(pc)
+        link.stats = {}
+        link.route = _route(pc, link.stats)
 
     try:
         await asyncio.wait_for(handshake(), timeout)

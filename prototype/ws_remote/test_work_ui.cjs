@@ -64,6 +64,27 @@ const mock = {
   assert.equal(row.children[2].value,50);
   assert.match(row.children[3].textContent,/Hub 中转/);
   assert.equal(row.children.at(-1).children.length,2);
+  const file={id:'tx-test',state:'completed',verified:true,source:{device_id:'alpha',path:'x'},target:{device_id:'beta',path:'y'},bytes:1024,total:1024,updated:123};
+  const content=el=>[el.textContent,...el.children.map(content)].join(' ');
+  function fileText(props) {
+    mock.drawFiles([{...file,...props}]);
+    return content($('fileJobs'));
+  }
+  const fallback='direct connection failed: TimeoutError';
+  assert.match(fileText({route:'relay',fallback}),/自动切换到 Hub 中转.*直连握手超时.*未保存两端/);
+  assert.match(fileText({route:'relay',requested_route:'relay'}),/指定 Hub 中转，未尝试直连/);
+  assert.doesNotMatch(fileText({route:'local'}),/直连诊断|STUN/);
+  const source={host4:2,local6:1,global6:0,stun:'configured',srflx:1,mapping:'translated'};
+  const target={host4:1,global6:2,stun:'off',srflx:0,mapping:'unknown'};
+  const data=fileText({route:'relay',fallback,diagnostics:{source,target,reason:'one_mapping',handshake_ms:8000}});
+  assert.match(data,/自动切换到 Hub 中转.*直连耗时 8000 ms.*仅一端/);
+  assert.match(data,/发送端.*内网 IPv6 × 1.*STUN 已配置.*IPv4 映射 × 1.*NAT 改写端口/);
+  assert.match(data,/接收端.*公网 IPv6 × 2.*STUN 未启用.*IPv4 映射 × 0/);
+  assert.doesNotMatch(data,/TimeoutError|未保存两端|unknown/);
+  assert.match(fileText({route:'p2p',diagnostics:{source,handshake_ms:0}}),/IPv4 P2P 直连.*直连耗时 0 ms/);
+  assert.match(fileText({route:'p2p-ipv6',diagnostics:{target}}),/IPv6 直连.*接收端/);
+  assert.match(fileText({route:'p2p-lan'}),/局域网直连/);
+  assert.doesNotMatch(fileText({route:'direct',diagnostics:{source:{srflx:'invalid'},reason:'unexpected'}}),/invalid|unexpected|undefined/);
   assert.equal($('devices').children.length,2);
   assert.equal($('devices').children[0].children[1].textContent,devices[0].display_name);
   $('selectAll').onclick();
@@ -93,5 +114,5 @@ const mock = {
   mock.ingest(page);
   mock.ingest(page);
   assert.equal(notices.length,1);
-  console.log('work UI passed: inventory, digest pinning, schedule, retry, cancellation, notifications');
+  console.log('work UI passed: transfer diagnostics, inventory, digest pinning, schedule, retry, cancellation, notifications');
 })().catch(err=>{console.error(err);process.exitCode=1;});

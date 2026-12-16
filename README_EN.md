@@ -2,6 +2,8 @@
 
 English · [简体中文](README.md)
 
+With 0.7.1, set `TW_STUN_URL=stun:stun.example.com:3478` on the Hub using your own STUN hostname. The Hub supplies it to both devices for direct transfers. Expand a transfer in the task center to inspect mappings, handshake time and relay fallback reasons.
+
 Version 0.7.0 adds device-to-device file jobs. Run `transfer company:D:/project/ home:D:/project/` after installing the CLI. Both paths refer to registered devices. The CLI returns a job ID and can exit immediately. The devices try a direct connection and fall back to an encrypted Hub relay. Open the task center to track progress, pause, resume or cancel. Both devices and the Hub need the new protocol. Existing upload and download commands remain available.
 
 Version 0.6.0 bundles a self-contained .NET 10 desktop helper for Windows x64. Run `context` to inspect available interpreters. Both `exec` and `start` accept `--script` for script files on the device, `--shell` to select an interpreter, and `--argv-json` for literal argument arrays. See the [CLI guide](skill/device-remote/README.md#跨平台脚本).

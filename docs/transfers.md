@@ -12,7 +12,15 @@ transfer company:D:/项目/ home:D:/项目/
 
 ## 网络和安装
 
-设备源码环境安装 `python -m pip install -r requirements.txt -r requirements-p2p.txt`。默认使用设备已有网络接口，跨 NAT 需要由部署方为设备进程配置可用的 `TW_STUN_URL`，例如 `stun:stun.example.com:3478`。即使配置了 STUN，也可能因网络条件无法直连，此时使用自动回退。两端始终需要连上 Hub。
+设备源码环境安装 `python -m pip install -r requirements.txt -r requirements-p2p.txt`。两端始终需要连上 Hub。
+
+### 私服 STUN 与直连诊断（0.7.1）
+
+1. 在自己的服务器上提供 STUN Binding 服务（可复用 coturn），确保设备所在网络能到达服务器的 UDP 端口。仅有 HTTPS 反向代理无法提供 STUN。
+2. 在 Hub 环境文件中设置 `TW_STUN_URL=stun:stun.example.com:3478`，将示例域名替换为自己的 STUN 主机，重启 Hub。0.7.1 起，Hub 会在尝试直连时自动下发此地址。设备本地环境变量优先，显式空值仅使用本机地址。没有配置时不联系第三方 STUN。0.7.0 设备仍需在本机设置。
+3. 用 `transfer` 提交一次自动选路的传输，在任务中心展开「传输详情」，或用 `transfer status ID --json` 查看 `diagnostics`。ICE 同时收集本地 IPv4、IPv6 和 STUN 映射，按优先级交错检查可用路径。首条成功协商的路径承载文件，传输窗口与分块随确认速度调整。握手超时或直连中断时，自动模式会切换到加密中转。
+
+两端的映射计数为零时，检查 STUN 配置和 UDP 可达性。公网映射存在仍可能因网络过滤或映射变化无法建联。端口保留或改写仅描述 STUN 观测，不能据此断定 NAT 类型。若已通过公网 IPv4 直连，设备还会比较对端实际使用的地址端口与其公布的映射。诊断仅保留计数、映射观察、握手耗时及可用的 ICE 往返延迟，不落盘候选 IP 或 SDP。
 
 ## 执行路径
 

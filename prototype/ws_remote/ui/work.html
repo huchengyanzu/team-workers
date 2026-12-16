@@ -29,6 +29,8 @@
     .file-job .row-between{gap:10px;flex-wrap:wrap}
     .file-job small{display:block;margin:6px 0}
     .file-job summary{cursor:pointer;font-size:12px;color:var(--c-text-2)}
+    .file-net{background:var(--c-surface-2);border-radius:var(--r-sm);padding:10px 12px;margin-top:8px;font-size:12px}
+    .file-net small:last-child{margin-bottom:0}
     .board{display:grid;grid-template-columns:minmax(310px,360px) minmax(0,1fr);gap:20px;align-items:start}
     .stack{display:grid;gap:18px;min-width:0;grid-template-columns:minmax(0,1fr)}
     .card-head,.card-body{padding:16px 20px}
@@ -509,7 +511,7 @@ async function toggleNotify() {
   text('noticeHint', notices ? '本页打开时提醒任务结果和设备上下线' : '桌面通知已关闭');
 }
 const fileStates = {queued:'等待中',running:'传输中',paused:'已暂停',failed:'未完成',canceled:'已取消',completed:'已完成'};
-const fileRoutes = {'p2p-lan':'局域网直连','p2p-ipv6':'IPv6 直连',p2p:'P2P 直连',local:'本机复制',direct:'协商直连',relay:'Hub 中转'};
+const fileRoutes = {'p2p-lan':'局域网直连','p2p-ipv6':'IPv6 直连',p2p:'IPv4 P2P 直连',local:'本机复制',direct:'协商直连',relay:'Hub 中转'};
 const actionLabels = {pause:'暂停',resume:'继续',cancel:'取消',retry:'重试'};
 function quantity(n) {
   if (!n) return '0 B';
@@ -525,6 +527,55 @@ async function manageFile(job,action,button) {
     await refresh();
   } catch (err) { alertAt('fileError',err.message); }
   finally {button.disabled=false;}
+}
+const routeReasons = new Map(Object.entries({
+  no_mapping:'直连握手超时，未检测到 IPv4 公网映射',
+  one_mapping:'直连握手超时，仅一端检测到 IPv4 公网映射',
+  ice_timeout:'直连握手超时，两端未能建立连接',
+  signal_timeout:'等待对端交换连接信息超时',
+  network:'直连时出现网络错误',
+  unavailable:'设备暂不支持直连',
+  interrupted:'直连传输中断'
+}));
+const mappingLabels = new Map(Object.entries({
+  translated:'NAT 改写端口',port_preserved:'NAT 保留端口',public:'公网 IPv4',
+  varies:'映射随目标变化',stable:'测试中映射保持一致'
+}));
+function candidateSummary(peer) {
+  const parts=[];
+  if (Number.isInteger(peer.host4)) parts.push('本机 IPv4 × '+peer.host4);
+  if (Number.isInteger(peer.global6)) parts.push('公网 IPv6 × '+peer.global6);
+  if (Number.isInteger(peer.local6)) parts.push('内网 IPv6 × '+peer.local6);
+  if (peer.stun==='off') parts.push('STUN 未启用');
+  else if (peer.stun==='configured') parts.push('STUN 已配置');
+  if (Number.isInteger(peer.srflx)) parts.push('IPv4 映射 × '+peer.srflx);
+  if (mappingLabels.has(peer.mapping)) parts.push(mappingLabels.get(peer.mapping));
+  return parts.join(' · ');
+}
+function drawNetwork(details,j) {
+  if (j.route==='local') return;
+  if (j.requested_route==='relay') {
+    details.append(node('small','','任务指定 Hub 中转，未尝试直连。'));
+    return;
+  }
+  const d=j.diagnostics || {};
+  const reason=routeReasons.get(d.reason) ||
+    (j.fallback==='direct connection failed: TimeoutError'?'直连握手超时':j.fallback);
+  const timing=Number.isInteger(d.handshake_ms)?' · 直连耗时 '+d.handshake_ms+' ms':'';
+  const lines=[];
+  for (const [role,label] of [['source','发送端'],['target','接收端']]) {
+    const info=d[role] && candidateSummary(d[role]);
+    if (info) lines.push(label+' · '+info);
+  }
+  if (!reason && !timing && !lines.length) return;
+  const panel=node('div','file-net');
+  const title=j.fallback?'自动切换到 Hub 中转':'直连诊断';
+  const latency=Number.isInteger(d.rtt_ms)?' · 往返延迟 '+d.rtt_ms+' ms':'';
+  panel.append(node('strong','',title+timing+latency));
+  if (reason) panel.append(node('small','',reason));
+  for (const line of lines) panel.append(node('small','',line));
+  if (j.fallback && !j.diagnostics) panel.append(node('small','','此记录未保存两端的网络详情。'));
+  details.append(panel);
 }
 const openFiles = new Set();
 function drawFiles(items) {
@@ -545,7 +596,7 @@ function drawFiles(items) {
     details.ontoggle=()=>details.open?openFiles.add(j.id):openFiles.delete(j.id);
     details.append(node('summary','','传输详情'),node('small','mono',j.id+' · '+stamp(j.updated)),
       node('small','', '文件 '+(j.files||0)+' · 跳过 '+(j.skipped||0)+' · 续传 '+quantity(j.resumed_bytes)+' · 中转流量 '+quantity(j.relay_bytes)+' · 分块 '+quantity(j.chunk_size)+' · 并发 '+(j.window||0)));
-    if (j.fallback) details.append(node('small','','切换中转的原因 · '+j.fallback));
+    drawNetwork(details,j);
     block.append(details);
     if (j.error || j.cleanup_error) block.append(node('small','error',j.cleanup_error||j.error));
     const actions=node('div','row');
