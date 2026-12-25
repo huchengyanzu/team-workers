@@ -337,7 +337,9 @@
 
     /* ---------- 弹窗 ---------- */
     var modalReturnFocus = null;
+    var tempTokenListCleanup = null;  // 临时 Token 列表弹窗关闭时停止轮询/焦点监听
     function closeModal() {
+      if (tempTokenListCleanup) { tempTokenListCleanup(); tempTokenListCleanup = null; }
       var root = $('modal-root');
       if (!root.firstChild) return;
       clear(root);
@@ -538,6 +540,11 @@
           if (isSelf) {
             acts.appendChild(el('button', { cls: 'btn btn-ghost btn-sm', text: '重置Token', title: '重置我自己的控制 Token',
               on: { click: function () { resetUserToken(u); } } }));
+            // 仅本人可下发/查看自己的临时 Token；他人行（含超管看他人）不出现任何入口
+            acts.appendChild(el('button', { cls: 'btn btn-ghost btn-sm', text: '下发临时Token', title: '为临时控制端下发仅能控制所选设备的临时 Token',
+              on: { click: openTempTokenModal } }));
+            acts.appendChild(el('button', { cls: 'btn btn-ghost btn-sm', text: '临时Token', title: '查看并管理我下发的临时 Token',
+              on: { click: openTempTokenListModal } }));
           }
           // 超管账号唯一且锁定：不提供改密/禁用/删除（后端也会拒绝禁用/删除唯一超管）
           if (u.role !== 'admin') {
@@ -665,6 +672,329 @@
         if (res.ok) { showTokenOnce(res.data.control_token, u.email||u.username); loadUsers(); }
         else toast(res.data.error || '重置失败', 'err');
       }).catch(function (e) { if (e.message !== 'unauthorized') toast('网络异常', 'err'); });
+    }
+
+    /* ---------- 临时控制 Token（仅本人；与后端 /api/temp-tokens 对接） ---------- */
+    // 与后端口径等价（>0、最多一位小数、整数部分不允许多余前导零，允许 0.5 = 30 分钟）
+    var TEMP_HOURS_RE = /^(?:0|[1-9][0-9]*)(\.[0-9])?$/;
+    var tempDeviceNames = {};
+
+    function tempApiError(res, fallback) {
+      if (res && res.status === 403) return (res.data && res.data.error) || '需要管理员会话登录，请重新登录后再试';
+      return (res && res.data && res.data.error) || fallback;
+    }
+
+    // 时长校验：与后端正则等价（>0、最多一位小数、不接受前导零/2./.5/非数字）
+    function checkTempHours(raw) {
+      var s = String(raw == null ? '' : raw).trim();
+      if (!s) return '请填写有效时长（小时）';
+      if (!/^-?[0-9.]+$/.test(s)) return '请输入数字，如 2 或 0.5';
+      if (s.charAt(0) === '-') return '有效时长必须大于 0 小时';
+      if ((s.match(/\./g) || []).length > 1) return '请按整数或一位小数填写，如 2、0.5、2.5';
+      var num = Number(s);
+      if (!isFinite(num) || num <= 0) return '有效时长必须大于 0 小时';
+      var parts = s.split('.');
+      if (parts[1] != null && parts[1].length > 1) return '小时数最多保留一位小数，如 0.5 或 2.5';
+      if (!/^(?:0|[1-9][0-9]*)$/.test(parts[0])) return '请按整数或一位小数填写，如 2、0.5、2.5';
+      if (!TEMP_HOURS_RE.test(s)) return '请按整数或一位小数填写，如 2、0.5、2.5';
+      return null;
+    }
+    // 下发前仅展示相对时长，不推算绝对到期时间（不使用 Date.now()）
+    function tempDurationPreview(s) {
+      if (checkTempHours(s)) return '';
+      var n = Number(s);
+      return String(n) + ' 小时 ≈ ' + String(Math.round(n * 60)) + ' 分钟';
+    }
+    // 剩余时间仅格式化服务端 remaining_seconds，不本地倒计时
+    function fmtRemaining(sec, status) {
+      if (status !== 'active') return '—';
+      if (sec == null || sec === '') return '—';
+      var n = Number(sec);
+      if (!isFinite(n) || n <= 0) return '—';
+      var days = Math.floor(n / 86400);
+      var hours = Math.floor((n % 86400) / 3600);
+      var mins = Math.floor((n % 3600) / 60);
+      var secs = Math.floor(n % 60);
+      var out = [];
+      if (days > 0) out.push(days + ' 天');
+      if (hours > 0) out.push(hours + ' 小时');
+      if (mins > 0) out.push(mins + ' 分钟');
+      if (!out.length) out.push(secs + ' 秒');
+      return out.join(' ');
+    }
+    function tempStatusBadge(status) {
+      if (status === 'active') return badge('生效中', 'badge-success');
+      if (status === 'expired') return badge('已到期', 'badge-plain');
+      if (status === 'revoked') return badge('已撤销', 'badge-danger');
+      return badge(textOf(status), 'badge-plain');
+    }
+    function tempDeviceCell(ids) {
+      var list = Array.isArray(ids) ? ids : [];
+      var names = list.map(function (id) { return tempDeviceNames[String(id)] || String(id); });
+      if (!names.length) return el('span', { cls: 'muted', text: '—' });
+      return el('span', {
+        cls: 'truncate',
+        text: names.slice(0, 2).join('、') + (names.length > 2 ? ' 等 ' + names.length + ' 台' : ''),
+        title: names.join('、')
+      });
+    }
+    async function refreshTempDeviceNames() {
+      try {
+        var res = await api('/api/devices');
+        if (res.ok && res.data && Array.isArray(res.data.devices)) {
+          var map = {};
+          res.data.devices.forEach(function (d) {
+            if (d && d.device_id != null) map[String(d.device_id)] = d.display_name || String(d.device_id);
+          });
+          tempDeviceNames = map;
+        }
+      } catch (e) { /* 名称映射失败则回退显示设备 ID */ }
+    }
+
+    // 明文仅存于本次弹窗闭包与 DOM，关闭即清空，绝不写入 localStorage/sessionStorage
+    function showTempTokenOnce(data, devices) {
+      var token = data.control_token || '';
+      var names = (devices || []).map(function (d) { return d.display_name || String(d.device_id); });
+      var summary = names.length
+        ? names.slice(0, 3).join('、') + (names.length > 3 ? ' 等 ' + names.length + ' 台' : '')
+        : '共 ' + (data.device_count || 0) + ' 台';
+      var warn = el('div', { cls: 'notice notice-warning' }, [
+        el('span', { cls: 'notice-icon', text: '⚠' }),
+        el('span', { text: '该 Token 仅显示这一次，关闭后无法再次查看；系统不保存明文回执。到期或撤销后立即失效，主 Token 不受影响。' })
+      ]);
+      var box = el('div', { cls: 'key-box' }, [
+        el('div', {}, [el('span', { cls: 'muted', text: 'token      : ' }), el('span', { text: token || '—' })]),
+        el('div', {}, [el('span', { cls: 'muted', text: '授权设备   : ' }), el('span', { text: summary, title: names.join('、') })]),
+        el('div', {}, [el('span', { cls: 'muted', text: '到期时间   : ' }), el('span', { text: fmtTs(data.expires_at) })]),
+        data.hint ? el('div', {}, [el('span', { cls: 'muted', text: '说明       : ' }), el('span', { text: String(data.hint) })]) : false
+      ]);
+      openModal(modalShell('临时 Token · 仅显示一次', [warn, box], [
+        el('button', { cls: 'btn btn-ghost', text: '关闭', on: { click: closeModal } }),
+        el('button', { cls: 'btn btn-primary', text: '复制 Token', on: { click: function () { copyText(token, '临时 Token 已复制'); } } })
+      ]));
+    }
+
+    // 下发临时 Token 表单弹窗
+    function openTempTokenModal() {
+      var err = el('div', { cls: 'form-error hidden', attrs: { role: 'alert' } });
+      var count = el('span', { cls: 'hint', text: '已选 0 台' });
+      var devBox = el('div', {
+        attrs: { id: 'tt-devices', style: 'display:flex;flex-direction:column;gap:8px;max-height:220px;overflow-y:auto;padding:2px 0' }
+      }, [el('div', { cls: 'muted' }, [el('span', { cls: 'spinner' }), document.createTextNode('正在加载设备…')])]);
+      var devField = el('div', { cls: 'field' }, [
+        el('div', { cls: 'row-between' }, [el('label', { cls: 'label', text: '允许控制的设备' }), count]),
+        devBox,
+        el('span', { cls: 'hint', text: '仅列表中勾选的设备可被该临时 Token 控制' })
+      ]);
+      var hours = el('input', {
+        cls: 'input input-mono',
+        attrs: { type: 'text', id: 'tt-hours', placeholder: '如 2 或 0.5', autocomplete: 'off', 'aria-label': '有效时长（小时）' }
+      });
+      var preview = el('span', { cls: 'hint', attrs: { role: 'status', 'aria-live': 'polite' } });
+      var hoursField = el('div', { cls: 'field' }, [
+        el('label', { cls: 'label', attrs: { for: 'tt-hours' }, text: '有效时长（小时）' }),
+        hours,
+        el('span', { cls: 'hint', text: '支持整数或一位小数，0.5 = 30 分钟；不填小数按整小时计算，以服务器时间为准到期' }),
+        preview
+      ]);
+      var risk = el('div', { cls: 'notice notice-warning' }, [
+        el('span', { cls: 'notice-icon', text: '⚠' }),
+        el('span', { text: '临时 Token 仅能控制所选设备，到期后自动失效。请仅交给可信的临时控制端，避免留存在公共设备或聊天记录中。' })
+      ]);
+      var deviceById = {};
+      function showErr(msg) {
+        err.textContent = msg || '';
+        err.classList.toggle('hidden', !msg);
+      }
+      function selectedIds() {
+        return Array.prototype.slice.call(devBox.querySelectorAll('input[type="checkbox"]:checked'))
+          .map(function (cb) { return cb.value; });
+      }
+      function refreshCount() { count.textContent = '已选 ' + selectedIds().length + ' 台'; }
+      function renderDevices(list, loadError) {
+        clear(devBox);
+        deviceById = {};
+        if (loadError) {
+          devBox.appendChild(el('div', { cls: 'inline-error' }, [
+            el('span', { text: loadError }),
+            el('button', { cls: 'btn btn-ghost btn-sm', text: '重试', type: 'button', on: { click: fetchDevices } })
+          ]));
+          refreshCount();
+          return;
+        }
+        if (!list.length) {
+          devBox.appendChild(el('div', { cls: 'muted', text: '暂无可用设备，请先在「设备管理」创建设备。' }));
+          refreshCount();
+          return;
+        }
+        list.forEach(function (d) {
+          if (!d || d.device_id == null) return;
+          var id = String(d.device_id);
+          deviceById[id] = d;
+          var cb = el('input', { attrs: { type: 'checkbox', value: id }, on: { change: refreshCount } });
+          devBox.appendChild(el('label', { cls: 'checkbox-row' }, [
+            cb,
+            el('span', { cls: 'grow truncate', text: textOf(d.display_name || id), title: '设备 ID: ' + id }),
+            el('span', { cls: 'muted', text: textOf(d.platform || '未知平台') }),
+            statusNode(d.status)
+          ]));
+        });
+        refreshCount();
+      }
+      async function fetchDevices() {
+        clear(devBox);
+        devBox.appendChild(el('div', { cls: 'muted' }, [el('span', { cls: 'spinner' }), document.createTextNode('正在加载设备…')]));
+        showErr('');
+        refreshCount();
+        try {
+          var res = await api('/api/devices');
+          if (!res.ok) throw new Error(tempApiError(res, '设备列表加载失败'));
+          renderDevices((res.data && res.data.devices) || [], null);
+        } catch (e) {
+          if (e.message === 'unauthorized') return;
+          renderDevices([], e.message || '网络异常，请重试');
+        }
+      }
+      hours.addEventListener('input', function () {
+        var p = tempDurationPreview(hours.value);
+        preview.textContent = p;
+        if (p) showErr('');
+      });
+      async function submit() {
+        showErr('');
+        var ids = selectedIds();
+        if (!ids.length) { showErr('请至少选择 1 台允许控制的设备'); return; }
+        var hoursStr = hours.value.trim();
+        var vErr = checkTempHours(hoursStr);
+        if (vErr) { showErr(vErr); hours.focus(); return; }
+        if (Number(hoursStr.split('.')[0]) > 8760) {
+          if (!confirm('授权时长超过 8760 小时（约 1 年），确定继续下发吗？')) return;
+        }
+        submitBtn.disabled = true; submitBtn.textContent = '下发中…';
+        try {
+          var res = await api('/api/temp-tokens', { method: 'POST', body: { hours: hoursStr, device_ids: ids } });
+          if (res.ok && res.data && res.data.control_token) {
+            var chosen = ids.map(function (id) { return deviceById[id] || { device_id: id }; });
+            closeModal();
+            showTempTokenOnce(res.data, chosen);
+            toast('临时 Token 已下发');
+          } else {
+            showErr(tempApiError(res, '下发失败，请重试'));
+            if (res.status === 404) fetchDevices();
+          }
+        } catch (e) {
+          if (e.message !== 'unauthorized') showErr('网络异常，请重试');
+        } finally {
+          if (document.querySelector('.modal-foot .btn-primary') === submitBtn) {
+            submitBtn.disabled = false; submitBtn.textContent = '下发临时 Token';
+          }
+        }
+      }
+      var modal = modalShell('下发临时 Token', [devField, hoursField, risk, err], [
+        el('button', { cls: 'btn btn-ghost', text: '取消', on: { click: closeModal } }),
+        el('button', { cls: 'btn btn-primary', text: '下发临时 Token', on: { click: submit } })
+      ], true);
+      var submitBtn = modal.querySelector('.modal-foot .btn-primary');
+      openModal(modal);
+      fetchDevices();
+    }
+
+    function renderTempTokenRow(t, onRevoke) {
+      t = t || {};
+      var acts = el('div', { cls: 'table-actions' });
+      // 仅服务端 status === 'active' 才提供撤销按钮
+      if (t.status === 'active') {
+        acts.appendChild(el('button', { cls: 'btn btn-ghost btn-sm', text: '撤销',
+          on: { click: function () { onRevoke(t); } } }));
+      } else {
+        acts.appendChild(el('span', { cls: 'muted', text: '—' }));
+      }
+      return el('tr', {}, [
+        el('td', {}, [tempDeviceCell(t.allowed_device_ids)]),
+        el('td', { cls: 'nowrap text-2', text: fmtTs(t.created_at) }),
+        el('td', { cls: 'nowrap text-2', text: fmtTs(t.expires_at) }),
+        el('td', { cls: 'nowrap text-2', text: fmtRemaining(t.remaining_seconds, t.status), title: '以服务端返回为准' }),
+        el('td', {}, [tempStatusBadge(t.status)]),
+        el('td', {}, [acts])
+      ]);
+    }
+
+    // 本人临时 Token 列表弹窗（只展示摘要，不展示明文、无复制/查看入口）
+    function openTempTokenListModal() {
+      var errBox = el('div', { cls: 'inline-error hidden', attrs: { role: 'alert' } }, [
+        el('span', { text: '' }),
+        el('button', { cls: 'btn btn-ghost btn-sm', text: '重试', type: 'button', on: { click: loadTokens } })
+      ]);
+      var tbody = el('tbody', { attrs: { id: 'tt-list-body' } });
+      var tableBox = el('div', { cls: 'table-wrap' }, [el('table', { cls: 'table' }, [
+        el('thead', {}, [el('tr', {}, ['授权设备', '下发时间', '到期时间', '剩余时间', '状态', '操作']
+          .map(function (h) { return el('th', { text: h }); }))]),
+        tbody
+      ])]);
+      var modal = modalShell('临时 Token', [
+        el('div', { cls: 'card-sub', text: '仅显示授权摘要，不保存明文；状态与剩余时间以服务端返回为准。' }),
+        errBox, tableBox
+      ], [
+        el('button', { cls: 'btn btn-ghost', text: '关闭', on: { click: closeModal } }),
+        el('button', { cls: 'btn btn-primary', text: '下发临时 Token', on: { click: openTempTokenModal } })
+      ], true);
+
+      async function loadTokens() {
+        if (!document.contains(tbody)) return;
+        errBox.classList.add('hidden');
+        tbody.setAttribute('aria-busy', 'true');
+        var loading = tbody.querySelector('.loading-row');
+        if (!loading && !tbody.children.length) {
+          clear(tbody);
+          tbody.appendChild(el('tr', { cls: 'empty-row loading-row' }, [el('td', { attrs: { colspan: '6', role: 'status' } }, [
+            el('span', { cls: 'spinner' }), document.createTextNode('正在加载临时 Token…')
+          ])]));
+        }
+        try {
+          var res = await api('/api/temp-tokens');
+          if (!document.contains(tbody)) return;
+          if (!res.ok) throw new Error(tempApiError(res, '临时 Token 列表加载失败'));
+          var tokens = (res.data && res.data.tokens) || [];
+          clear(tbody);
+          if (!tokens.length) {
+            tbody.appendChild(el('tr', { cls: 'empty-row' }, [el('td', { attrs: { colspan: '6' } }, [
+              el('div', { cls: 'empty-state' }, [
+                el('strong', { text: '暂无临时 Token' }),
+                el('span', { text: '暂无临时 Token，可点击「下发临时Token」为临时控制端授权。' })
+              ])
+            ])]));
+            return;
+          }
+          tokens.forEach(function (t) { tbody.appendChild(renderTempTokenRow(t, revoke)); });
+        } catch (e) {
+          if (e.message === 'unauthorized' || !document.contains(tbody)) return;
+          if (!tbody.children.length || tbody.querySelector('.loading-row')) {
+            clear(tbody);
+            tbody.appendChild(el('tr', { cls: 'empty-row' }, [el('td', { text: '临时 Token 列表暂不可用，请重试', attrs: { colspan: '6' } })]));
+          }
+          errBox.firstChild.textContent = e.message || '网络异常，请重试';
+          errBox.classList.remove('hidden');
+        } finally { if (document.contains(tbody)) tbody.removeAttribute('aria-busy'); }
+      }
+      async function revoke(t) {
+        if (!confirm('确定撤销该临时 Token 吗？撤销后立即失效，不影响主 Token 和其他临时 Token。')) return;
+        try {
+          var res = await api('/api/temp-tokens/' + encodeURIComponent(t.id), { method: 'DELETE' });
+          if (!res.ok) { toast(tempApiError(res, '撤销失败'), 'err'); return; }
+          toast('临时 Token 已撤销');
+          await loadTokens();
+        } catch (e) { if (e.message !== 'unauthorized') toast('网络异常，请重试', 'err'); }
+      }
+      openModal(modal);
+      refreshTempDeviceNames().then(loadTokens);
+      // 状态与剩余时间只通过重新请求刷新，不本地倒计时
+      var timer = setInterval(function () { if (document.contains(tbody)) loadTokens(); }, 60000);
+      function onFocus() { if (document.contains(tbody)) loadTokens(); }
+      window.addEventListener('focus', onFocus);
+      tempTokenListCleanup = function () {
+        clearInterval(timer);
+        window.removeEventListener('focus', onFocus);
+      };
     }
 
     function setUserPassword(u) {

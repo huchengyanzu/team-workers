@@ -31,9 +31,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -83,8 +86,26 @@ def new_id(prefix: str) -> str:
 
 
 def hash_key(key: str) -> str:
-    import hashlib
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _chunks(seq, size: int = 500):
+    """把列表按 SQLite 变量上限分块（本期不限制勾选设备数量）。"""
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+@dataclass(frozen=True)
+class AuthScope:
+    """临时控制 Token 的授权范围：仅可访问指定设备，直到 expires_at。"""
+    temp_token_id: int
+    user_id: int
+    allowed_device_ids: frozenset[str]
+    expires_at: str
+    issued_at: str
+
+    def allows(self, device_id: str) -> bool:
+        return device_id in self.allowed_device_ids
 
 
 def client_ip(headers: dict, peer_ip: str = "", trusted_proxies=DEFAULT_TRUSTED_PROXIES) -> str:
@@ -320,11 +341,23 @@ class Hub:
         rows = self._q("SELECT owner_id FROM devices WHERE device_id=?", (device_id,))
         return (rows[0][0] or 0) if rows else 0
 
-    def list_devices(self, owner_id: int) -> list[dict]:
-        rows = self._q(
-            "SELECT device_id,display_name,platform,status,info_json,last_seen,enabled "
-            "FROM devices WHERE owner_id=? ORDER BY created_at", (owner_id,)
-        )
+    def list_devices(self, owner_id: int, device_ids: list[str] | None = None) -> list[dict]:
+        """列本人设备；传 device_ids 时仅列指定设备（默认 None 等价旧行为）。"""
+        sql = ("SELECT device_id,display_name,platform,status,info_json,last_seen,enabled "
+               "FROM devices WHERE owner_id=?")
+        args: list = [owner_id]
+        if device_ids is not None:
+            ids = sorted(set(device_ids))
+            if not ids:
+                return []
+            # IN 按 ≤500 分块再 OR 合并，避免超出 SQLite 变量上限
+            parts = []
+            for chunk in _chunks(ids, 500):
+                parts.append("device_id IN (%s)" % ",".join("?" for _ in chunk))
+                args.extend(chunk)
+            sql += " AND (" + " OR ".join(parts) + ")"
+        sql += " ORDER BY created_at"
+        rows = self._q(sql, args)
         out = []
         for r in rows:
             device_id, name, platform, _status, info_json, last_seen, enabled = r
@@ -341,13 +374,30 @@ class Hub:
             })
         return out
 
-    def overview(self, owner_id: int, log_scope: dict | None = None) -> dict:
-        devices = self.list_devices(owner_id)
+    def overview(self, owner_id: int, log_scope: dict | None = None,
+                 device_ids: list[str] | None = None) -> dict:
+        """概览；传 device_ids 时设备/今日任务/最近日志均只统计勾选设备。"""
+        devices = self.list_devices(owner_id, device_ids=device_ids)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        tasks = self._q(
-            "SELECT COUNT(*) FROM tasks WHERE owner_id=? AND created_at LIKE ?",
-            (owner_id, today + "%"),
-        )[0][0]
+        clauses = ["owner_id=?", "created_at LIKE ?"]
+        args: list = [owner_id, today + "%"]
+        if device_ids is not None:
+            ids = sorted(set(device_ids))
+            if not ids:
+                tasks = 0
+            else:
+                parts = []
+                for chunk in _chunks(ids, 500):
+                    parts.append("device_id IN (%s)" % ",".join("?" for _ in chunk))
+                    args.extend(chunk)
+                clauses.append("(" + " OR ".join(parts) + ")")
+                tasks = self._q(
+                    "SELECT COUNT(*) FROM tasks WHERE " + " AND ".join(clauses), args
+                )[0][0]
+        else:
+            tasks = self._q(
+                "SELECT COUNT(*) FROM tasks WHERE " + " AND ".join(clauses), args
+            )[0][0]
         return {
             "devices_total": len(devices),
             "devices_online": sum(1 for d in devices if d["status"] == "online"),
@@ -604,9 +654,13 @@ class Hub:
             self.transfers.pop(request_id, None)
 
     async def dispatch_task(self, device_id: str, tool: str, arguments: dict,
-                            owner_id: int) -> tuple[int, dict]:
+                            owner_id: int,
+                            allowed_device_ids: list[str] | None = None) -> tuple[int, dict]:
         # 越权保护：设备不归调用者 → 当作不存在（不泄露设备是否属于他人）
         if not US.owns_device(self.db_path, owner_id, device_id):
+            return 404, {"error": "设备不存在：%s" % device_id}
+        # 纵深防御：临时 token 授权范围之外的设备同样按不存在处理
+        if allowed_device_ids is not None and device_id not in allowed_device_ids:
             return 404, {"error": "设备不存在：%s" % device_id}
         conn = self.conns.get(device_id)
         if not conn or time.time() - conn.last_seen > HEARTBEAT_TIMEOUT:
@@ -645,6 +699,15 @@ class Hub:
 class HttpApi:
     TOOLS = ("exec", "start_job", "query_job", "cancel_job",
              "file_read", "file_write", "file_list")
+    # 固定虚拟摘要：临时 token 未命中路径执行一次 compare_digest 平衡耗时
+    _DUMMY_TEMP_DIGEST = hashlib.sha256(b"tw_invalid_dummy_digest").hexdigest()
+    # 按小时授权，一位小数：0.5=30 分钟、0.1=6 分钟；零时长由 _parse_hours 拒绝
+    _HOURS_RE = re.compile(r"^(?:0|[1-9][0-9]*)(\.[0-9])?$")
+    # 临时 token 早期总闸白名单中的 GET 路径（fail-closed）
+    _TEMP_TOKEN_GET_PATHS = frozenset((
+        "/api/session", "/api/overview", "/api/devices",
+        "/api/logs", "/api/log-actions",
+    ))
 
     def __init__(self, hub: Hub, db_path: str, control_token: str,
                  secure_cookie: bool = False, trusted_proxies=DEFAULT_TRUSTED_PROXIES):
@@ -658,6 +721,7 @@ class HttpApi:
         self.sessions = SessionStore()
         self.guard = LoginGuard()
         self.reset_guard = ResetCodeGuard()
+        self._temp_denied_at: dict[str, float] = {}  # 401 失败审计按 IP 每秒最多 1 条
 
     # ---------- 鉴权 ----------
     def _token_user(self, headers: dict) -> dict | None:
@@ -665,7 +729,7 @@ class HttpApi:
         u = US.get_by_token(self.db_path, headers.get("x-control-token", ""))
         return u if (u and u["enabled"]) else None
 
-    def _authenticate(self, headers: dict, cookies: dict) -> tuple[dict | None, str, dict | None]:
+    def _authenticate(self, headers: dict, cookies: dict) -> tuple[dict | None, str, dict | None, AuthScope | None]:
         sid = cookies.get("session", "")
         session = self.sessions.get(sid)
         if session is not None:
@@ -673,10 +737,32 @@ class HttpApi:
             uid = session.get("user_id")
             user = US.get_by_id(self.db_path, uid) if uid else None
             if user and user["enabled"]:
-                return user, "session", session
+                return user, "session", session, None
             self.sessions.destroy(sid)
         user = self._token_user(headers)
-        return user, "token" if user else "", None
+        if user:
+            return user, "token", None, None
+        value = headers.get("x-control-token", "")
+        if not isinstance(value, str):
+            value = ""
+        token_hash = hashlib.sha256(value.encode("utf-8")).hexdigest()
+        # 未命中路径固定执行一次常量时间比对，平衡命中/未命中时序
+        hmac.compare_digest(token_hash, self._DUMMY_TEMP_DIGEST)
+        if value.startswith("tw_"):
+            row = US.get_temp_token_by_hash(self.db_path, token_hash)
+            now = now_iso()
+            # 状态判定与列表共用 US.temp_token_status（revoked → expired → active）
+            if row and US.temp_token_status(row, now) == "active":
+                u = US.get_by_id(self.db_path, row["user_id"])
+                if u and u["enabled"]:
+                    scope = AuthScope(
+                        temp_token_id=row["id"], user_id=u["id"],
+                        allowed_device_ids=frozenset(row.get("allowed_device_ids") or ()),
+                        expires_at=row["expires_at"], issued_at=row.get("created_at") or "",
+                    )
+                    US.touch_temp_token_last_used(self.db_path, row["id"])
+                    return u, "temp_token", None, scope
+        return None, "", None, None
 
     @staticmethod
     def _actor(user: dict) -> str:
@@ -685,8 +771,88 @@ class HttpApi:
     def _require_admin(self, user: dict) -> bool:
         return user["role"] == "admin"
 
-    def _log_scope(self, user: dict) -> dict | None:
+    def _log_scope(self, user: dict, scope: AuthScope | None = None) -> dict | None:
+        """构造审计日志可见范围；单参调用保持既有行为（兼容 test_log_scope.py）。"""
+        if scope is not None:
+            # 管理员下发的临时 token 也不得获得 None（全量）范围
+            return {"user_id": user["id"], "targets": sorted(scope.allowed_device_ids)}
         return None if self._require_admin(user) else {"user_id": user["id"]}
+
+    def _check_device_access(self, user: dict, scope: AuthScope | None, device_id: str) -> bool:
+        """临时 token 路径的设备访问校验：本人 + 授权范围 + 设备启用。"""
+        if not US.owns_device(self.db_path, user["id"], device_id):
+            return False
+        if scope is None:
+            return True
+        if not scope.allows(device_id):
+            return False
+        # 设备禁用后不可操作；重新启用后恢复（不修改 token 授权清单）
+        try:
+            with closing(sqlite3.connect(self.db_path)) as c, c:
+                row = c.execute(
+                    "SELECT enabled FROM devices WHERE device_id=? AND owner_id=?",
+                    (device_id, user["id"]),
+                ).fetchone()
+        except sqlite3.Error:
+            return False
+        return bool(row and row[0] == 1)
+
+    def _audit_temp_token_denied(self, ip: str) -> None:
+        """401 失败审计按 IP 每秒最多 1 条，防止日志刷爆。"""
+        now = time.monotonic()
+        last = self._temp_denied_at.get(ip)
+        if last is not None and now - last < 1.0:
+            return
+        self._temp_denied_at[ip] = now
+        if len(self._temp_denied_at) > 1024:
+            for key in [k for k, v in self._temp_denied_at.items() if now - v >= 1.0]:
+                self._temp_denied_at.pop(key, None)
+        self.hub.audit.log("temp_token_use_denied", actor="-", ip=ip, result="fail")
+
+    @classmethod
+    def _parse_hours(cls, value) -> tuple[int | None, str]:
+        """解析小时字符串为整数秒；纯字符串整数运算，禁 float；仅做可表示性护栏。"""
+        if type(value) is not str or len(value) > 20 or not cls._HOURS_RE.fullmatch(value):
+            return None, "hours 格式不正确"
+        whole, _, frac = value.partition(".")
+        duration_seconds = int(whole) * 3600 + (int(frac) if frac else 0) * 360
+        if duration_seconds <= 0:
+            return None, "hours 格式不正确"
+        max_seconds = int((datetime.max.replace(tzinfo=timezone.utc)
+                           - datetime.now(timezone.utc)).total_seconds())
+        if duration_seconds > max_seconds:
+            return None, "时长超出系统可表示范围"
+        return duration_seconds, ""
+
+    def _owned_device_ids(self, owner_id: int, device_ids: list[str]) -> set[str]:
+        """按 ≤500 分块查询本人名下设备 ID（不泄露他人设备存在性）。"""
+        owned: set[str] = set()
+        for chunk in _chunks(device_ids, 500):
+            try:
+                with closing(sqlite3.connect(self.db_path)) as c, c:
+                    rows = c.execute(
+                        "SELECT device_id FROM devices WHERE owner_id=? AND device_id IN (%s)"
+                        % ",".join("?" for _ in chunk),
+                        (owner_id, *chunk),
+                    ).fetchall()
+            except sqlite3.Error:
+                continue
+            owned.update(r[0] for r in rows)
+        return owned
+
+    def _temp_token_allowed(self, method: str, path: str) -> bool:
+        """早期总闸白名单（fail-closed）：临时 token 仅放行受限控制 API。
+
+        仅：GET session/overview/devices/logs/log-actions、POST tasks、GET tasks/{id}。
+        其余路径（管理台、temp-tokens 管理、transfers/work/plans/windesk 等）一律拒绝。
+        """
+        if method == "GET" and path in self._TEMP_TOKEN_GET_PATHS:
+            return True
+        if method == "POST" and path == "/api/tasks":
+            return True
+        if method == "GET" and path.startswith("/api/tasks/"):
+            return True
+        return False
 
     def _static(self, name: str) -> Response:
         allowed = {"login.html", "admin.html", "work.html", "theme.css", "favicon.png"}
@@ -873,8 +1039,11 @@ class HttpApi:
             return await self._forgot_reset(body, ip)
 
         # ===== 需鉴权 =====
-        user, via, session = self._authenticate(headers, cookies)
+        user, via, session, scope = self._authenticate(headers, cookies)
         if not user:
+            token_header = headers.get("x-control-token", "")
+            if isinstance(token_header, str) and token_header.startswith("tw_"):
+                self._audit_temp_token_denied(ip)
             if path.endswith(".html"):
                 return redirect("/login.html")
             return json_resp(401, {"error": "未登录或凭证无效"})
@@ -882,6 +1051,16 @@ class HttpApi:
         src_ip = session["ip"] if session else ip
         owner_id = user["id"]
         audit = partial(self.hub.audit.log, actor=actor, actor_id=owner_id, ip=src_ip)
+
+        # 早期总闸（fail-closed 白名单）：临时 token 仅限受限控制 API，
+        # 必须在 /api/transfers、/api/work、/api/plans、/api/transfer、/api/windesk
+        # 以及管理台等全部分支之前拦截。
+        if scope is not None and not self._temp_token_allowed(method, path):
+            if path.startswith("/api/admin/") or path == "/admin.html":
+                return json_resp(403, {"error": "管理台操作请用会话登录"})
+            if path.startswith("/api/temp-tokens"):
+                return json_resp(403, {"error": "请用管理台登录后管理临时 Token"})
+            return json_resp(403, {"error": "临时 Token 无权访问该接口"})
 
         if method == "POST" and path == "/api/logout" and session:
             self.sessions.destroy(cookies.get("session", ""))
@@ -909,9 +1088,16 @@ class HttpApi:
                 "Set-Cookie": cookie_header("session", "", self.secure_cookie, 0),
             })
         if method == "GET" and path == "/api/session":
-            return json_resp(200, {"username": actor, "email": user["username"],
-                                   "id": user["id"], "role": user["role"],
-                                   "via": via, "hub_version": VERSION})
+            data = {"username": actor, "email": user["username"],
+                    "id": user["id"], "role": user["role"],
+                    "via": via, "hub_version": VERSION}
+            if scope is not None:
+                data.update({
+                    "scoped": True,
+                    "expires_at": scope.expires_at,
+                    "device_count": len(scope.allowed_device_ids),
+                })
+            return json_resp(200, data)
         if method == "GET" and path == "/work.html":
             return self._static("work.html")
         if path == "/api/transfers" or path.startswith("/api/transfers/"):
@@ -934,9 +1120,76 @@ class HttpApi:
             return self._static("admin.html")
 
         if method == "GET" and path == "/api/overview":
-            return json_resp(200, self.hub.overview(owner_id, self._log_scope(user)))
+            return json_resp(200, self.hub.overview(
+                owner_id, self._log_scope(user, scope),
+                device_ids=sorted(scope.allowed_device_ids) if scope else None))
         if method == "GET" and path == "/api/devices":
-            return json_resp(200, {"devices": self.hub.list_devices(owner_id), "hub_version": VERSION})
+            return json_resp(200, {"devices": self.hub.list_devices(
+                owner_id, device_ids=sorted(scope.allowed_device_ids) if scope else None),
+                "hub_version": VERSION})
+        # ===== 临时 Token 管理（仅本人会话登录，不要求 admin） =====
+        if path == "/api/temp-tokens" and method == "POST":
+            if via != "session":
+                return json_resp(403, {"error": "请用管理台登录后管理临时 Token"})
+            duration, err = self._parse_hours(body.get("hours"))
+            if err:
+                audit("temp_token_issued", target="-", result="reject", detail=err)
+                return json_resp(400, {"error": err})
+            device_ids = body.get("device_ids")
+            if (not isinstance(device_ids, list) or not device_ids
+                    or any(type(x) is not str or not x or len(x) > 128 for x in device_ids)):
+                audit("temp_token_issued", target="-", result="reject",
+                      detail="invalid device_ids")
+                return json_resp(400, {"error": "device_ids 格式不正确"})
+            ids = sorted(set(device_ids))
+            owned = self._owned_device_ids(owner_id, ids)
+            if len(owned) != len(ids):
+                # 含非本人/不存在设备：统一 404，不回显具体 ID
+                audit("temp_token_issued", target="-", result="reject",
+                      detail="duration_s=%d count=%d ip=%s" % (duration, len(ids), src_ip))
+                return json_resp(404, {"error": "设备不存在"})
+            tid, token, _prefix, expires_at = US.issue_temp_token(
+                self.db_path, owner_id, ids, duration, ip_created=src_ip)
+            audit("temp_token_issued", target="temp_token#%s" % tid,
+                  detail="devices=%s duration_s=%d expires=%s count=%d ip=%s" % (
+                      ",".join(ids), duration, expires_at, len(ids), src_ip),
+                  result="ok")
+            return json_resp(200, {
+                "ok": True, "id": tid, "control_token": token,
+                "expires_at": expires_at, "duration_seconds": duration,
+                "device_count": len(ids),
+                "hint": "临时 Token 仅显示这一次，请立即保存",
+            }, {"Cache-Control": "no-store"})
+        if path == "/api/temp-tokens" and method == "GET":
+            if via != "session":
+                return json_resp(403, {"error": "请用管理台登录后管理临时 Token"})
+            return json_resp(200, {
+                "tokens": US.list_temp_tokens(self.db_path, owner_id),
+                "server_time": now_iso(),
+            }, {"Cache-Control": "no-store"})
+        if path.startswith("/api/temp-tokens/") and method == "DELETE":
+            if via != "session":
+                return json_resp(403, {"error": "请用管理台登录后管理临时 Token"})
+            seg = path.split("/")
+            if len(seg) != 4 or not seg[3].isdigit():
+                return json_resp(400, {"error": "invalid temp token id"})
+            tid = int(seg[3])
+            try:
+                with closing(sqlite3.connect(self.db_path)) as c, c:
+                    row = c.execute("SELECT user_id FROM temp_tokens WHERE id=?", (tid,)).fetchone()
+            except sqlite3.Error:
+                row = None
+            if row is None:
+                return json_resp(404, {"error": "temp token not found"})
+            if row[0] != owner_id:
+                audit("temp_token_revoke_denied", target="temp_token#%d" % tid,
+                      result="fail", detail="非本人撤销临时 Token 被拒绝")
+                return json_resp(403, {"error": "只能撤销自己的临时 Token"})
+            revoked_at = US.revoke_temp_token(self.db_path, tid, owner_id)
+            if revoked_at is None:
+                return json_resp(404, {"error": "temp token not found"})
+            audit("temp_token_revoked", target="temp_token#%d" % tid, result="ok")
+            return json_resp(200, {"ok": True, "id": tid, "revoked_at": revoked_at})
         if method == "POST" and path == "/api/admin/devices":
             name = str(body.get("display_name", "")).strip()[:128]
             if not name:
@@ -1041,6 +1294,9 @@ class HttpApi:
             device_owner = self.hub.device_owner_id(device_id)
             tool = str(body.get("tool", ""))
             arguments = body.get("arguments") or {}
+            # 临时 token 越权设备按不存在处理，且不写 task_rejected 审计
+            if scope is not None and not self._check_device_access(user, scope, device_id):
+                return json_resp(404, {"error": "设备不存在：%s" % device_id})
             if tool not in self.TOOLS or not isinstance(arguments, dict):
                 audit("task_rejected", target=device_id, target_owner_id=device_owner,
                       detail="tool=%s" % tool, result="reject")
@@ -1048,7 +1304,9 @@ class HttpApi:
             timeout = arguments.get("timeout")
             if timeout is not None and (type(timeout) not in (float, int) or not 0 < timeout <= 86400):
                 return json_resp(400, {"error": "timeout must be in (0, 86400] seconds"})
-            status, result = await self.hub.dispatch_task(device_id, tool, arguments, owner_id)
+            status, result = await self.hub.dispatch_task(
+                device_id, tool, arguments, owner_id,
+                allowed_device_ids=sorted(scope.allowed_device_ids) if scope else None)
             audit("task_dispatch", target=device_id, target_owner_id=device_owner,
                   detail="tool=%s" % tool,
                   result="ok" if status == 200 else ("offline" if status == 409 else "fail"))
@@ -1057,6 +1315,11 @@ class HttpApi:
             task_id = quote(path.split("/")[3], safe="")
             if not US.owns_task(self.db_path, owner_id, task_id):
                 return json_resp(404, {"error": "task not found"})
+            # 临时 token 只能查被授权设备上的任务，越权按不存在处理
+            if scope is not None:
+                did = US.task_device_id(self.db_path, task_id)
+                if not did or not scope.allows(did):
+                    return json_resp(404, {"error": "task not found"})
             task = self.hub.get_task(task_id)
             return (json_resp(200, task) if task else json_resp(404, {"error": "task not found"}))
         # ===== 用户管理（仅 admin） =====
@@ -1194,14 +1457,14 @@ class HttpApi:
                     action=query.get("action", [""])[0],
                     result=result_filter,
                     page=page,
-                    scope=self._log_scope(user),
+                    scope=self._log_scope(user, scope),
                 )
             except ValueError as exc:
                 return json_resp(400, {"error": str(exc)})
             return json_resp(200, rows)
         if method == "GET" and path == "/api/log-actions":
             # 动作下拉候选：只汇总当前用户可见日志中的 action（供前端 datalist 用）
-            actions = self.hub.audit.distinct_actions(self._log_scope(user))
+            actions = self.hub.audit.distinct_actions(self._log_scope(user, scope))
             return json_resp(200, {"actions": actions})
         return json_resp(404, {"error": "not found"})
 

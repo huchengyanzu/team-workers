@@ -109,6 +109,7 @@ class Distribution(unittest.IsolatedAsyncioTestCase):
                 {"id": 1, "username": "fixture", "role": "user"},
                 "session",
                 {"ip": "127.0.0.1"},
+                None,
             ),
         ):
             denied = await api.route("POST", "/api/transfers", {}, {}, {}, {})

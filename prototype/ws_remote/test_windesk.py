@@ -241,6 +241,7 @@ class Loopback(unittest.IsolatedAsyncioTestCase):
                 {"id": 1, "username": "fixture", "role": "user"},
                 "session",
                 {"ip": "127.0.0.1"},
+                None,
             ),
         ):
             self.assertEqual((await api.route("POST", "/api/windesk", {}, body, {}, {})).status, 403)

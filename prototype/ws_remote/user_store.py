@@ -20,8 +20,10 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import json
 import secrets
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -41,7 +43,7 @@ def _connect(db_path: str):
 
 
 def init_schema(db_path: str) -> None:
-    """建 users/email_codes 表，为旧表补列（幂等）。"""
+    """建 users/email_codes/temp_tokens 表，为旧表补列（幂等）。"""
     with _connect(db_path) as c:
         c.executescript(
             """
@@ -66,6 +68,22 @@ def init_schema(db_path: str) -> None:
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_email_codes_email ON email_codes(email, purpose, used);
+            CREATE TABLE IF NOT EXISTS temp_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_hash TEXT NOT NULL UNIQUE,
+                token_prefix TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                allowed_device_ids TEXT NOT NULL,
+                duration_seconds INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked_at TEXT,
+                last_used_at TEXT,
+                ip_created TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_temp_tokens_user ON temp_tokens(user_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_temp_tokens_expires ON temp_tokens(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_temp_tokens_user_active ON temp_tokens(user_id, revoked_at, expires_at);
             """
         )
         # 旧库补 email 列（唯一索引不能在含 NULL 的旧行上直接建，用普通索引去重由应用层保证）
@@ -270,6 +288,182 @@ def token_matches(user: dict, token: str) -> bool:
     return bool(token) and hmac.compare_digest(token, user["control_token"])
 
 
+# ---------- 临时控制 Token ----------
+# 库中只存 SHA-256 摘要；明文仅在 issue_temp_token 返回一次。
+# last_used_at 写入按 token_id 做进程内单调时钟节流，避免每请求争写锁。
+_TEMP_TOKEN_LAST_USED: dict[int, float] = {}
+_TEMP_TOKEN_TOUCH_MAX = 4096
+
+
+def issue_temp_token(db_path: str, user_id: int, allowed_device_ids,
+                     duration_seconds: int, ip_created: str = "") -> tuple[int, str, str, str]:
+    """签发限定设备、按小时到期的临时 token。
+
+    返回 (id, token 明文, token_prefix, expires_at)；明文绝不落库。
+    """
+    token = "tw_" + secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    token_prefix = token[:10]
+    devices = sorted({str(x) for x in (allowed_device_ids or [])})
+    allowed_json = json.dumps(devices, ensure_ascii=False)
+    created_at = now_iso()
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(seconds=int(duration_seconds))
+    ).isoformat(timespec="seconds")
+    with _connect(db_path) as c:
+        cur = c.execute(
+            "INSERT INTO temp_tokens(token_hash,token_prefix,user_id,allowed_device_ids,"
+            "duration_seconds,created_at,expires_at,revoked_at,last_used_at,ip_created) "
+            "VALUES(?,?,?,?,?,?,?,NULL,NULL,?)",
+            (token_hash, token_prefix, int(user_id), allowed_json, int(duration_seconds),
+             created_at, expires_at, ip_created or ""),
+        )
+        tid = cur.lastrowid
+    return tid, token, token_prefix, expires_at
+
+
+def get_temp_token_by_hash(db_path: str, token_hash: str) -> dict | None:
+    """按 SHA-256 摘要取单行；不做过期/撤销判定（由鉴权层统一处理，避免状态 oracle）。"""
+    if not token_hash:
+        return None
+    with _connect(db_path) as c:
+        cur = c.execute("SELECT * FROM temp_tokens WHERE token_hash=?", (token_hash,))
+        d = _row_named(cur, cur.fetchone())
+    if d is not None:
+        try:
+            devices = json.loads(d["allowed_device_ids"])
+            d["allowed_device_ids"] = [str(x) for x in devices] if isinstance(devices, list) else []
+        except (ValueError, TypeError):
+            d["allowed_device_ids"] = []
+    return d
+
+
+def temp_token_status(row, now: str | None = None) -> str:
+    """临时 token 状态的单一事实来源：revoked | expired | active。
+
+    row 可为 dict 或含 revoked_at / expires_at 键的映射；now 默认 now_iso()，
+    与鉴权过期谓词 expires_at > now_iso() 同源（UTC ISO 秒，字典序即时间序）。
+    """
+    now = now or now_iso()
+    revoked_at = row.get("revoked_at") if hasattr(row, "get") else None
+    expires_at = row.get("expires_at") if hasattr(row, "get") else None
+    if revoked_at:
+        return "revoked"
+    if not expires_at or expires_at <= now:
+        return "expired"
+    return "active"
+
+
+def list_temp_tokens(db_path: str, user_id: int) -> list[dict]:
+    """列出本人临时 token（不含摘要/明文），附设备数、状态与剩余秒数。"""
+    now = now_iso()
+    try:
+        now_dt = datetime.fromisoformat(now)
+    except (ValueError, TypeError):
+        now_dt = datetime.now(timezone.utc)
+    with _connect(db_path) as c:
+        cur = c.execute(
+            "SELECT id,token_prefix,created_at,expires_at,duration_seconds,allowed_device_ids,"
+            "revoked_at,last_used_at,ip_created FROM temp_tokens WHERE user_id=? "
+            "ORDER BY created_at DESC, id DESC",
+            (user_id,),
+        )
+        rows = cur.fetchall()
+    out = []
+    for r in rows:
+        try:
+            devices = json.loads(r[5])
+            devices = [str(x) for x in devices] if isinstance(devices, list) else []
+        except (ValueError, TypeError):
+            devices = []
+        item = {
+            "id": r[0], "token_prefix": r[1], "created_at": r[2], "expires_at": r[3],
+            "duration_seconds": r[4], "allowed_device_ids": devices,
+            "device_count": len(devices), "revoked_at": r[6], "last_used_at": r[7],
+            "ip_created": r[8],
+        }
+        status = temp_token_status(item, now)
+        remaining = 0
+        if status == "active":
+            try:
+                remaining = max(0, int((datetime.fromisoformat(item["expires_at"]) - now_dt).total_seconds()))
+            except (ValueError, TypeError):
+                remaining = 0
+        item["status"] = status
+        item["remaining_seconds"] = remaining
+        out.append(item)
+    return out
+
+
+def revoke_temp_token(db_path: str, token_id: int, user_id: int) -> str | None:
+    """撤销本人名下指定临时 token；幂等返回 revoked_at，非本人/不存在返回 None。"""
+    now = now_iso()
+    with _connect(db_path) as c:
+        c.execute(
+            "UPDATE temp_tokens SET revoked_at=? WHERE id=? AND user_id=? AND revoked_at IS NULL",
+            (now, token_id, user_id),
+        )
+        row = c.execute(
+            "SELECT revoked_at FROM temp_tokens WHERE id=? AND user_id=?", (token_id, user_id)
+        ).fetchone()
+    return row[0] if row else None
+
+
+def revoke_temp_tokens_by_user(db_path: str, user_id: int,
+                               conn: sqlite3.Connection | None = None) -> int:
+    """撤销指定用户全部未撤销的临时 token，返回影响行数。
+
+    传入 conn 时直接复用调用方事务（禁用用户联动）；否则独立事务。
+    """
+    now = now_iso()
+    sql = "UPDATE temp_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL"
+    if conn is not None:
+        return conn.execute(sql, (now, user_id)).rowcount
+    with _connect(db_path) as c:
+        return c.execute(sql, (now, user_id)).rowcount
+
+
+def delete_temp_tokens_by_user(db_path: str, user_id: int,
+                               conn: sqlite3.Connection | None = None) -> int:
+    """物理删除指定用户的临时 token，返回影响行数（不依赖 FK CASCADE）。"""
+    sql = "DELETE FROM temp_tokens WHERE user_id=?"
+    if conn is not None:
+        return conn.execute(sql, (user_id,)).rowcount
+    with _connect(db_path) as c:
+        return c.execute(sql, (user_id,)).rowcount
+
+
+def task_device_id(db_path: str, task_id: str) -> str | None:
+    """查 task 所属 device_id；任务不存在返回 None。"""
+    if not task_id:
+        return None
+    with _connect(db_path) as c:
+        if not c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'"
+        ).fetchone():
+            return None
+        row = c.execute("SELECT device_id FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    return row[0] if row else None
+
+
+def touch_temp_token_last_used(db_path: str, token_id: int,
+                               min_interval_seconds: int = 60) -> None:
+    """按单调时钟节流更新 last_used_at；异常静默吞掉，不影响鉴权。"""
+    now = time.monotonic()
+    last = _TEMP_TOKEN_LAST_USED.get(token_id)
+    if last is not None and now - last < min_interval_seconds:
+        return
+    _TEMP_TOKEN_LAST_USED[token_id] = now
+    if len(_TEMP_TOKEN_LAST_USED) > _TEMP_TOKEN_TOUCH_MAX:
+        for k in sorted(_TEMP_TOKEN_LAST_USED, key=_TEMP_TOKEN_LAST_USED.get)[:_TEMP_TOKEN_TOUCH_MAX // 4]:
+            _TEMP_TOKEN_LAST_USED.pop(k, None)
+    try:
+        with _connect(db_path) as c:
+            c.execute("UPDATE temp_tokens SET last_used_at=? WHERE id=?", (now_iso(), token_id))
+    except Exception:
+        pass
+
+
 # ---------- 变更 ----------
 def create_user(db_path: str, email: str, password: str, role: str = "user") -> tuple[dict | None, str]:
     """邮箱即身份：username 列与 email 列都存邮箱。返回 (user, error)。"""
@@ -311,6 +505,9 @@ def reset_token(db_path: str, uid: int) -> str:
 def set_enabled(db_path: str, uid: int, enabled: bool) -> None:
     with _connect(db_path) as c:
         c.execute("UPDATE users SET enabled=? WHERE id=?", (1 if enabled else 0, uid))
+        if not enabled:
+            # 同事务撤销该用户全部临时 token，避免禁用后仍有临时凭证可用
+            revoke_temp_tokens_by_user(db_path, uid, conn=c)
 
 
 def delete_user(db_path: str, uid: int) -> tuple[bool, str]:
@@ -328,6 +525,7 @@ def delete_user(db_path: str, uid: int) -> tuple[bool, str]:
         if c.execute("SELECT COUNT(*) FROM devices WHERE owner_id=?", (uid,)).fetchone()[0]:
             return False, "该用户仍有设备，请先删除或转移设备"
         c.execute("DELETE FROM users WHERE id=?", (uid,))
+        delete_temp_tokens_by_user(db_path, uid, conn=c)
     return True, ""
 
 
