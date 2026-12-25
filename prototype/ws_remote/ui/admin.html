@@ -377,8 +377,10 @@
     function modalShell(title, bodyKids, footKids, wide) {
       var body = el('div', { cls: 'modal-body' }, bodyKids);
       var foot = el('div', { cls: 'modal-foot' }, footKids);
+      // wide 支持 true（560px）/ 'xl'（1120px，宽表格弹窗）/ 缺省（480px）
+      var sizeCls = wide === 'xl' ? ' modal-xl' : (wide ? ' modal-wide' : '');
       return el('div', {
-        cls: 'modal' + (wide ? ' modal-wide' : ''),
+        cls: 'modal' + sizeCls,
         attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'modal-title', tabindex: '-1' }
       }, [
         el('div', { cls: 'modal-head' }, [
@@ -1005,7 +1007,7 @@
         el('button', { cls: 'btn btn-ghost btn-sm', text: '重试', type: 'button', on: { click: loadTokens } })
       ]);
       var tbody = el('tbody', { attrs: { id: 'tt-list-body' } });
-      var tableBox = el('div', { cls: 'table-wrap' }, [el('table', { cls: 'table' }, [
+      var tableBox = el('div', { cls: 'table-wrap' }, [el('table', { cls: 'table temp-token-table' }, [
         el('thead', {}, [el('tr', {}, ['授权设备', '权限', '下发时间', '到期时间', '剩余时间', '状态', '操作']
           .map(function (h) { return el('th', { text: h }); }))]),
         tbody
@@ -1016,7 +1018,7 @@
       ], [
         el('button', { cls: 'btn btn-ghost', text: '关闭', on: { click: closeModal } }),
         el('button', { cls: 'btn btn-primary', text: '下发临时 Token', on: { click: openTempTokenModal } })
-      ], true);
+      ], 'xl');
 
       async function loadTokens() {
         if (!document.contains(tbody)) return;
