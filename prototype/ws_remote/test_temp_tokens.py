@@ -88,16 +88,24 @@ class TempTokenFixture(unittest.IsolatedAsyncioTestCase):
     def data(self, resp) -> dict:
         return json.loads(resp.body.decode("utf-8"))
 
-    async def issue(self, hours="1", device_ids=None, *, sid=None, user=None):
+    async def issue(self, hours="1", device_ids=None, *, sid=None, user=None,
+                    permissions=None):
         if sid is None:
             sid = self.sids[(user or self.alice)["id"]]
         if device_ids is None:
             device_ids = [self.dev_a]
+        if permissions is None:
+            # 权限开关（5 组、默认全关）落地后，签发必须显式勾选；
+            # 本文件旧用例默认勾「基础控制」，使 overview/devices/tasks/logs 断言口径不变。
+            permissions = ["basic"]
         return await self.req("POST", "/api/temp-tokens", sid=sid,
-                              body={"hours": hours, "device_ids": device_ids})
+                              body={"hours": hours, "device_ids": device_ids,
+                                    "permissions": permissions})
 
-    async def issue_ok(self, hours="1", device_ids=None, *, sid=None, user=None) -> dict:
-        resp = await self.issue(hours, device_ids, sid=sid, user=user)
+    async def issue_ok(self, hours="1", device_ids=None, *, sid=None, user=None,
+                       permissions=None) -> dict:
+        resp = await self.issue(hours, device_ids, sid=sid, user=user,
+                                permissions=permissions)
         self.assertEqual(resp.status, 200, (resp.status, resp.body))
         data = self.data(resp)
         self.assertTrue(data["control_token"].startswith("tw_"))
@@ -170,6 +178,7 @@ class TestDurationParsing(TempTokenFixture):
                 d = self.data(resp)
                 self.assertEqual(d["duration_seconds"], expected)
                 self.assertEqual(d["device_count"], 1)
+                self.assertEqual(d["permissions"], ["basic"])
                 self.assertIn("仅显示这一次", d["hint"])
                 self.assertTrue(d["control_token"].startswith("tw_"))
                 self.assertGreater(len(d["control_token"]), 40)
@@ -487,21 +496,35 @@ class TestPermissionBoundary(TempTokenFixture):
         d = await self.issue_ok("1", [self.dev_a])
         token = d["control_token"]
         tid = d["id"]
+        admin_err = "管理台操作请用会话登录"
+        temp_err = "请用管理台登录后管理临时 Token"
         blocked = [
-            ("GET", "/admin.html", None),
-            ("GET", "/api/admin/users", None),
-            ("GET", "/api/admin/devices", None),
-            ("POST", "/api/admin/devices", {"display_name": "x"}),
-            ("POST", f"/api/admin/users/{self.alice['id']}/enabled", {"enabled": False}),
-            ("GET", "/api/temp-tokens", None),
-            ("POST", "/api/temp-tokens", {"hours": "1", "device_ids": [self.dev_a]}),
-            ("DELETE", f"/api/temp-tokens/{tid}", None),
+            ("GET", "/admin.html", None, admin_err),
+            ("GET", "/api/admin/users", None, admin_err),
+            ("GET", "/api/admin/devices", None, admin_err),
+            ("POST", "/api/admin/devices", {"display_name": "x"}, admin_err),
+            ("POST", f"/api/admin/users/{self.alice['id']}/enabled", {"enabled": False}, admin_err),
+            ("GET", "/api/temp-tokens", None, temp_err),
+            ("POST", "/api/temp-tokens", {"hours": "1", "device_ids": [self.dev_a],
+                                          "permissions": ["basic"]}, temp_err),
+            ("GET", f"/api/temp-tokens/{tid}", None, temp_err),
+            ("DELETE", f"/api/temp-tokens/{tid}", None, temp_err),
+            # 权限动态可变后新增的 PATCH 同样在总闸内：临时 Token 不得自我提权
+            ("PATCH", f"/api/temp-tokens/{tid}", {"permissions": ["basic", "transfer"]}, temp_err),
         ]
-        for method, path, body in blocked:
+        for method, path, body, expected in blocked:
             with self.subTest(method=method, path=path):
                 r = await self.req(method, path, token=token, body=body)
                 self.assertEqual(r.status, 403, (path, r.body))
-        self.assertEqual((await self.req("GET", "/api/session", token=token)).status, 200)
+                self.assertEqual(self.data(r)["error"], expected)
+        # PATCH 自我提权被拦后权限不变，且会话端点始终 200 并回显 permissions
+        row = next(x for x in self.temp_token_rows() if x["id"] == tid)
+        self.assertEqual(json.loads(row["permissions"]), ["basic"])
+        s = await self.req("GET", "/api/session", token=token)
+        self.assertEqual(s.status, 200, s.body)
+        payload = self.data(s)
+        self.assertEqual(payload["via"], "temp_token")
+        self.assertEqual(payload["permissions"], ["basic"])
 
     async def test_cross_user_revoke_denied_and_own_missing_id_404(self):
         d = await self.issue_ok("2")
@@ -522,15 +545,21 @@ class TestPermissionBoundary(TempTokenFixture):
         d = await self.issue_ok("1")
         cases = [
             ("GET", "/api/temp-tokens", None),
-            ("POST", "/api/temp-tokens", {"hours": "1", "device_ids": [self.dev_a]}),
+            ("POST", "/api/temp-tokens", {"hours": "1", "device_ids": [self.dev_a],
+                                          "permissions": ["basic"]}),
             ("DELETE", f"/api/temp-tokens/{d['id']}", None),
+            ("PATCH", f"/api/temp-tokens/{d['id']}", {"permissions": ["basic", "transfer"]}),
         ]
         for method, path, body in cases:
             with self.subTest(method=method, path=path):
                 r = await self.req(method, path, token=self.alice["control_token"], body=body)
                 self.assertEqual(r.status, 403, (path, r.body))
-        # 403 未撤销凭证
+                self.assertEqual(self.data(r)["error"], "请用管理台登录后管理临时 Token")
+        # 403 未撤销凭证，也未改动权限（主 token 不能改临时 token 权限）
         self.assertEqual((await self.req("GET", "/api/session", token=d["control_token"])).status, 200)
+        row = next(x for x in self.temp_token_rows() if x["id"] == d["id"])
+        self.assertEqual(json.loads(row["permissions"]), ["basic"])
+        self.assertIsNone(row["revoked_at"])
 
     async def test_session_cookie_takes_precedence_over_temp_token_header(self):
         d_bob = await self.issue_ok("1", [self.dev_bob], user=self.bob)
@@ -544,7 +573,8 @@ class TestPermissionBoundary(TempTokenFixture):
         self.assertEqual({x["device_id"] for x in devs}, {self.dev_a, self.dev_b})
         r = await self.req("POST", "/api/temp-tokens", sid=alice_sid,
                            headers={"x-control-token": d_bob["control_token"]},
-                           body={"hours": "1", "device_ids": [self.dev_a]})
+                           body={"hours": "1", "device_ids": [self.dev_a],
+                                 "permissions": ["basic"]})
         # headers 中附带他人临时 token，但会话仍优先
         self.assertEqual(r.status, 200, r.body)
         s2 = self.data(await self.req("GET", "/api/session", sid=alice_sid, token="tw_bogus"))
@@ -555,14 +585,18 @@ class TestPermissionBoundary(TempTokenFixture):
         bad_format = [[], "dev-a", [123], [""], ["x" * 129], [None]]
         for ids in bad_format:
             with self.subTest(device_ids=repr(ids)):
+                # permissions 合法：确保 400 的确来自 device_ids 校验（校验顺序 device_ids 最前）
                 r = await self.req("POST", "/api/temp-tokens", sid=sid,
-                                   body={"hours": "1", "device_ids": ids})
+                                   body={"hours": "1", "device_ids": ids,
+                                         "permissions": ["basic"]})
                 self.assertEqual(r.status, 400, (ids, r.body))
+                self.assertEqual(self.data(r)["error"], "device_ids 格式不正确")
         for foreign in (self.dev_bob, "dev-nonexistent"):
             with self.subTest(foreign=foreign):
                 before = len(self.temp_token_rows())
                 r = await self.req("POST", "/api/temp-tokens", sid=sid,
-                                   body={"hours": "1", "device_ids": [self.dev_a, foreign]})
+                                   body={"hours": "1", "device_ids": [self.dev_a, foreign],
+                                         "permissions": ["basic"]})
                 self.assertEqual(r.status, 404)
                 self.assertEqual(self.data(r)["error"], "设备不存在")
                 self.assertNotIn(foreign, r.body.decode("utf-8"))
@@ -594,6 +628,7 @@ class TestCredentialSecurity(TempTokenFixture):
             self.assertTrue(item["token_prefix"].startswith("tw_"))
             self.assertIn(item["status"], ("active", "expired", "revoked"))
             self.assertIsInstance(item["remaining_seconds"], int)
+            self.assertEqual(item["permissions"], ["basic"])
         self.assertNotIn(token, body)
         self.assertNotIn(digest, body)
 
@@ -602,6 +637,11 @@ class TestCredentialSecurity(TempTokenFixture):
         self.assertEqual(self.needle_hits(token, audit_only=True), 0)
         self.assertEqual(self.needle_hits("tw_", audit_only=True), 0)
         self.assertGreaterEqual(self.audit_count("temp_token_issued", "ok"), 1)
+        # 签发审计 detail 记录权限组，但仍不含任何凭证明文
+        ok_detail = next(r["detail"] for r in self.audit_rows()
+                         if r["action"] == "temp_token_issued" and r["result"] == "ok")
+        self.assertIn("permissions=", ok_detail)
+        self.assertNotIn(digest, ok_detail)
 
     async def test_forged_tampered_empty_and_long_tokens_all_401_uniform(self):
         d = await self.issue_ok("1")
@@ -634,8 +674,10 @@ class TestCompatibilityAndIdempotency(TempTokenFixture):
             idx = {r[1] for r in c.execute("PRAGMA index_list(temp_tokens)").fetchall()}
         self.assertTrue({"token_hash", "token_prefix", "user_id", "allowed_device_ids",
                          "duration_seconds", "created_at", "expires_at", "revoked_at",
-                         "last_used_at", "ip_created"}.issubset(cols))
+                         "last_used_at", "ip_created", "permissions"}.issubset(cols))
         self.assertTrue(idx)
+        row = next(r for r in self.temp_token_rows() if r["id"] == d["id"])
+        self.assertEqual(json.loads(row["permissions"]), ["basic"])
         self.assertTrue(any(r["id"] == d["id"] for r in self.temp_token_rows()))
         self.assertEqual((await self.req("GET", "/api/session",
                                          token=d["control_token"])).status, 200)
@@ -732,14 +774,20 @@ class TestCompatibilityAndIdempotency(TempTokenFixture):
 # 6. 0.9.0 边界：合并 transfers / work / plans / transfer / windesk 后的总闸与兼容
 # ==========================================================================
 class TestZeroNineZeroBoundary(TempTokenFixture):
-    """0.9.0 新增端点一律不得被临时 Token 触达（白名单 fail-closed），且不产生副作用。
+    """0.9.0 端点按权限组 fail-closed 放行；未开启的权限组一律 403 且不产生副作用。
 
     白名单总闸在 /api/transfers、/api/work、/api/plans、/api/transfer、/api/windesk
     与静态页面等全部分支之前拦截，所以 403 后相关表行数与 plans 内存记录必须不变。
+    （权限开关落地后：缺省签发的 Token 只有「基础控制」，其余 4 组按组给中文文案。）
     """
 
-    # 白名单总闸默认文案（非管理台、非 temp-tokens 管理路径）
+    # 总闸默认文案（路径未归入任何权限组：既非管理台、也非 temp-tokens 管理路径）
     GATE_ERR = "临时 Token 无权访问该接口"
+    ADMIN_ERR = "管理台操作请用会话登录"
+    TEMP_MANAGE_ERR = "请用管理台登录后管理临时 Token"
+
+    def _group_err(self, group: str) -> str:
+        return "该临时 Token 未开启「%s」权限" % US.TEMP_PERMISSION_LABELS[group]
 
     def _side_effect_snapshot(self) -> dict:
         tables = ("transfer_jobs", "workflow_runs", "workflow_events",
@@ -750,59 +798,106 @@ class TestZeroNineZeroBoundary(TempTokenFixture):
         return counts
 
     async def test_temp_token_blocked_on_all_new_zero_nine_endpoints(self):
-        d = await self.issue_ok("1", [self.dev_a, self.dev_b])
+        d = await self.issue_ok("1", [self.dev_a, self.dev_b])  # 只开「基础控制」
         token = d["control_token"]
         health_step = {"steps": [{"id": "s1", "device_id": self.dev_a, "recipe": "health"}]}
         blocked = [
-            ("GET", "/work.html", None),
-            ("POST", "/api/transfers", {
+            ("workflow", "GET", "/work.html", None),
+            ("transfer", "POST", "/api/transfers", {
                 "source": {"device_id": self.dev_a, "path": "/tmp/a"},
                 "targets": [{"device_id": self.dev_b, "path": "/tmp/b"}],
             }),
-            ("GET", "/api/transfers", None),
-            ("GET", "/api/transfers/tx-0123456789ab", None),
-            ("POST", "/api/transfers/tx-0123456789ab/cancel", {}),
-            ("POST", "/api/work", dict(key="blocked-run", **health_step)),
-            ("POST", "/api/work/preview", dict(key="blocked-preview", **health_step)),
-            ("GET", "/api/work", None),
-            ("GET", "/api/work/events", None),
-            ("GET", "/api/work/run-0123456789ab", None),
-            ("POST", "/api/work/run-0123456789ab", {"action": "cancel"}),
-            ("POST", "/api/plans", {"items": [{
-                "device_id": self.dev_a, "command": ["uname", "-a"], "effect": "probe",
-            }]}),
-            ("GET", "/api/plans/plan-0123456789ab", None),
-            ("POST", "/api/plans/plan-0123456789ab", {"decision": "确认"}),
-            ("POST", "/api/transfer", {
+            ("transfer", "GET", "/api/transfers", None),
+            ("transfer", "GET", "/api/transfers/tx-0123456789ab", None),
+            ("transfer", "POST", "/api/transfers/tx-0123456789ab/cancel", {}),
+            ("transfer", "POST", "/api/transfer", {
                 "device_id": self.dev_a, "arguments": {"op": "stat", "path": "/tmp/a"},
             }),
+            ("workflow", "POST", "/api/work", dict(key="blocked-run", **health_step)),
+            ("workflow", "POST", "/api/work/preview", dict(key="blocked-preview", **health_step)),
+            ("workflow", "GET", "/api/work", None),
+            ("workflow", "GET", "/api/work/events", None),
+            ("workflow", "GET", "/api/work/run-0123456789ab", None),
+            ("workflow", "POST", "/api/work/run-0123456789ab", {"action": "cancel"}),
+            ("plans", "POST", "/api/plans", {"items": [{
+                "device_id": self.dev_a, "command": ["uname", "-a"], "effect": "probe",
+            }]}),
+            ("plans", "GET", "/api/plans/plan-0123456789ab", None),
+            ("plans", "POST", "/api/plans/plan-0123456789ab", {"decision": "确认"}),
         ]
+        audit_before = len(self.audit_rows())
         before = self._side_effect_snapshot()
-        for method, path, body in blocked:
+        for group, method, path, body in blocked:
+            with self.subTest(group=group, method=method, path=path):
+                r = await self.req(method, path, token=token, body=body)
+                self.assertEqual(r.status, 403, (path, r.body))
+                self.assertEqual(self.data(r)["error"], self._group_err(group))
+        # 未归入任何权限组的路径仍是默认文案（不是「未开启 XX 权限」）
+        unmapped = [
+            ("POST", "/api/logout", None),
+            ("GET", "/api/tasks", None),
+            ("GET", "/api/plans", None),
+            ("DELETE", "/api/tasks/task-0123456789ab", None),
+            ("GET", "/api/dashboard", None),
+        ]
+        for method, path, body in unmapped:
             with self.subTest(method=method, path=path):
                 r = await self.req(method, path, token=token, body=body)
                 self.assertEqual(r.status, 403, (path, r.body))
                 self.assertEqual(self.data(r)["error"], self.GATE_ERR)
-        # 403 后未产生 transfer_jobs / workflow_runs / workflow_events / 新 plan / 新任务
+        # 403 后未产生 transfer_jobs / workflow_runs / workflow_events / 新 plan / 新任务，
+        # 也未写任何业务审计（含 temp_token_issued 等）
         self.assertEqual(self._side_effect_snapshot(), before)
+        self.assertEqual(len(self.audit_rows()), audit_before)
         self.assertEqual(before["transfer_jobs"], 0)
         self.assertEqual(before["workflow_runs"], 0)
         self.assertEqual(before["plans_in_memory"], 0)
 
     async def test_windesk_blocked_for_temp_token_and_via_guard_holds(self):
-        d = await self.issue_ok("1", [self.dev_a])
-        token = d["control_token"]
+        """windesk 权限组 + 设备级收敛 + via 护栏三层防线。"""
         body = {"device_id": self.dev_a, "arguments": {"op": "status"}}
+        d_basic = await self.issue_ok("1", [self.dev_a])  # 未开 windesk
+        d_wd = await self.issue_ok("1", [self.dev_a], permissions=["windesk"])
         before = self._side_effect_snapshot()
-        # 第一道：白名单总闸
-        r = await self.req("POST", "/api/windesk", token=token, body=body)
+
+        # ① 未开启 windesk 权限组：总闸 403 + 中文组名
+        r = await self.req("POST", "/api/windesk", token=d_basic["control_token"], body=body)
         self.assertEqual(r.status, 403, r.body)
-        self.assertEqual(self.data(r)["error"], self.GATE_ERR)
-        # 第二道（纵深防御）：模拟总闸被误放宽，/api/windesk 分支内 via != "token" 仍必须 403
+        self.assertEqual(self.data(r)["error"], self._group_err("windesk"))
+
+        # ② 已开 windesk 但设备在白名单外：设备级收敛 404（与不存在同形）
+        r = await self.req("POST", "/api/windesk", token=d_wd["control_token"],
+                           body={"device_id": self.dev_b, "arguments": {"op": "status"}})
+        self.assertEqual(r.status, 404, r.body)
+        self.assertEqual(self.data(r)["error"], "device not found")
+        r_missing = await self.req("POST", "/api/windesk", token=d_wd["control_token"],
+                                   body={"device_id": "dev-nonexistent",
+                                         "arguments": {"op": "status"}})
+        self.assertEqual(r_missing.body, r.body)
+
+        # ③ 会话调 /api/windesk：via 护栏 403（不因会话而放宽）
+        r = await self.req("POST", "/api/windesk", sid=self.sids[self.alice["id"]], body=body)
+        self.assertEqual(r.status, 403, r.body)
+        self.assertEqual(self.data(r)["error"], "control token required")
+
+        # ④ 白名单内设备：过设备校验后进入业务（离线设备按既定 409 device_offline）
+        r = await self.req("POST", "/api/windesk", token=d_wd["control_token"], body=body)
+        self.assertEqual(r.status, 409, r.body)
+        self.assertEqual(self.data(r)["error_code"], "device_offline")
+
+        # ⑤ 纵深防御：模拟总闸被误放宽，windesk 分支内仍按设备白名单收敛，且会话仍被 via 护栏拦
         with patch.object(self.api, "_temp_token_allowed", return_value=True):
-            r2 = await self.req("POST", "/api/windesk", token=token, body=body)
-        self.assertEqual(r2.status, 403, r2.body)
-        self.assertEqual(self.data(r2)["error"], "control token required")
+            r_a = await self.req("POST", "/api/windesk", token=d_basic["control_token"], body=body)
+            r_b = await self.req("POST", "/api/windesk", token=d_basic["control_token"],
+                                 body={"device_id": self.dev_b, "arguments": {"op": "status"}})
+            r_s = await self.req("POST", "/api/windesk", sid=self.sids[self.alice["id"]],
+                                 body=body)
+        self.assertEqual(r_a.status, 409, r_a.body)          # 白名单内 → 业务（离线 409）
+        self.assertEqual(self.data(r_a)["error_code"], "device_offline")
+        self.assertEqual(r_b.status, 404, r_b.body)          # 白名单外 → 仍 404
+        self.assertEqual(self.data(r_b)["error"], "device not found")
+        self.assertEqual(r_s.status, 403, r_s.body)          # 会话 → via 护栏
+        self.assertEqual(self.data(r_s)["error"], "control token required")
         self.assertEqual(self._side_effect_snapshot(), before)
 
     async def test_session_cookie_still_full_scope_on_tasks_and_devices(self):
@@ -859,13 +954,27 @@ class TestZeroNineZeroBoundary(TempTokenFixture):
         self.assertEqual(s["hub_version"], VERSION)
         self.assertEqual((s["id"], s["email"], s["role"]),
                          (self.alice["id"], "alice@x.com", "user"))
-        # 主 token 会话载荷保持旧形状（不含 scoped / expires_at / device_count）
+        # 权限开关：默认签发的临时 Token 只开「基础控制」，会话载荷回显规范化顺序
+        self.assertEqual(s["permissions"], ["basic"])
+        # 多组权限按固定顺序回显（与服务端 TEMP_PERMISSIONS 一致）
+        d2 = await self.issue_ok("1", [self.dev_a],
+                                 permissions=["windesk", "transfer", "basic"])
+        s2 = self.data(await self.req("GET", "/api/session", token=d2["control_token"]))
+        self.assertEqual(s2["permissions"], ["basic", "transfer", "windesk"])
+        # 主 token 会话载荷保持旧形状（不含 scoped / expires_at / device_count / permissions）
         main = self.data(await self.req("GET", "/api/session", token=self.alice["control_token"]))
         self.assertEqual(main["via"], "token")
         self.assertEqual(main["hub_version"], VERSION)
         self.assertFalse(main.get("scoped", False))
         self.assertNotIn("expires_at", main)
         self.assertNotIn("device_count", main)
+        self.assertNotIn("permissions", main)
+        self.assertNotIn("scoped", main)
+        # 会话登录同样不带这两个新增字段（前端旧逻辑不受影响）
+        sess = self.data(await self.req("GET", "/api/session", sid=self.sids[self.alice["id"]]))
+        self.assertEqual(sess["via"], "session")
+        self.assertNotIn("permissions", sess)
+        self.assertNotIn("scoped", sess)
 
 
 if __name__ == "__main__":

@@ -79,13 +79,19 @@ def init_schema(db_path: str) -> None:
                 expires_at TEXT NOT NULL,
                 revoked_at TEXT,
                 last_used_at TEXT,
-                ip_created TEXT NOT NULL DEFAULT ''
+                ip_created TEXT NOT NULL DEFAULT '',
+                permissions TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_temp_tokens_user ON temp_tokens(user_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_temp_tokens_expires ON temp_tokens(expires_at);
             CREATE INDEX IF NOT EXISTS idx_temp_tokens_user_active ON temp_tokens(user_id, revoked_at, expires_at);
             """
         )
+        # 旧库补 temp_tokens.permissions 列（SQLite 无 ADD COLUMN IF NOT EXISTS）。
+        # 补列后旧行取默认值 '[]'（无权限，fail-closed）；重复调用幂等。
+        tcols = {r[1] for r in c.execute("PRAGMA table_info(temp_tokens)").fetchall()}
+        if "permissions" not in tcols:
+            c.execute("ALTER TABLE temp_tokens ADD COLUMN permissions TEXT NOT NULL DEFAULT '[]'")
         # 旧库补 email 列（唯一索引不能在含 NULL 的旧行上直接建，用普通索引去重由应用层保证）
         ucols = {r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()}
         if "email" not in ucols:
@@ -294,18 +300,96 @@ def token_matches(user: dict, token: str) -> bool:
 _TEMP_TOKEN_LAST_USED: dict[int, float] = {}
 _TEMP_TOKEN_TOUCH_MAX = 4096
 
+# 临时 token 权限开关：固定元组顺序 = 规范化顺序 = UI 展示顺序。
+# 库内以 JSON 字符串数组存储（如 '["basic","transfer"]'），旧行默认 '[]' = 无任何权限。
+TEMP_PERMISSIONS = ("basic", "transfer", "workflow", "plans", "windesk")
+TEMP_PERMISSION_LABELS = {
+    "basic": "基础控制",
+    "transfer": "文件传输",
+    "workflow": "工作流",
+    "plans": "计划审批",
+    "windesk": "桌面 WinDesk",
+}
+PERM_EMPTY_ERR = "请至少选择 1 项权限"
+PERM_FORMAT_ERR = "permissions 格式不正确"
+
+
+def normalize_permissions(value) -> tuple[list[str] | None, str]:
+    """签发与编辑共用唯一校验入口：任意输入 → (规范化权限 list, 错误文案)。
+
+    - None / [] → (None, PERM_EMPTY_ERR)：至少要选 1 项。
+    - 非 list、含非 str 元素、含未知枚举 → (None, PERM_FORMAT_ERR)。
+    - 重复项静默去重；输出按 TEMP_PERMISSIONS 固定顺序。
+    """
+    if value is None:
+        return None, PERM_EMPTY_ERR
+    if type(value) is not list:
+        return None, PERM_FORMAT_ERR
+    if not value:
+        return None, PERM_EMPTY_ERR
+    picked: set[str] = set()
+    for item in value:
+        if type(item) is not str:
+            return None, PERM_FORMAT_ERR
+        if item not in TEMP_PERMISSIONS:
+            return None, PERM_FORMAT_ERR
+        picked.add(item)
+    return [p for p in TEMP_PERMISSIONS if p in picked], ""
+
+
+def parse_permissions(value) -> list[str]:
+    """库内 TEXT/JSON 字符串/任意输入 → 规范化权限 list（容错 fail-closed，不抛异常）。
+
+    坏 JSON、非 list、未知枚举、非 str 元素、None 一律丢弃；结果去重并固定顺序。
+    """
+    if value is None:
+        return []
+    data = value
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            data = json.loads(value)
+        except (ValueError, TypeError):
+            return []
+    if isinstance(data, (set, frozenset, tuple)):
+        data = list(data)
+    if not isinstance(data, list):
+        return []
+    picked = {x for x in data if type(x) is str and x in TEMP_PERMISSIONS}
+    return [p for p in TEMP_PERMISSIONS if p in picked]
+
+
+def ordered_permissions(perms) -> list[str]:
+    """把 frozenset/任意可迭代 → 固定顺序的规范化权限 list。"""
+    if perms is None:
+        return []
+    if isinstance(perms, (set, frozenset, tuple)):
+        perms = list(perms)
+    elif isinstance(perms, (str, bytes, bytearray)):
+        return parse_permissions(perms)
+    elif not isinstance(perms, list):
+        try:
+            perms = list(perms)
+        except TypeError:
+            return []
+    return parse_permissions(list(perms))
+
 
 def issue_temp_token(db_path: str, user_id: int, allowed_device_ids,
-                     duration_seconds: int, ip_created: str = "") -> tuple[int, str, str, str]:
+                     duration_seconds: int, ip_created: str = "",
+                     permissions=None) -> tuple[int, str, str, str]:
     """签发限定设备、按小时到期的临时 token。
 
     返回 (id, token 明文, token_prefix, expires_at)；明文绝不落库。
+    permissions 为权限开关集合（未传/非法/空 → 落库 '[]'，fail-closed 无任何权限；
+    业务侧校验由 server 用 normalize_permissions 完成，这里只做净化不报错）。
     """
     token = "tw_" + secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     token_prefix = token[:10]
     devices = sorted({str(x) for x in (allowed_device_ids or [])})
     allowed_json = json.dumps(devices, ensure_ascii=False)
+    perms = normalize_permissions(permissions)[0] or []
+    permissions_json = json.dumps(perms, ensure_ascii=False)
     created_at = now_iso()
     expires_at = (
         datetime.now(timezone.utc) + timedelta(seconds=int(duration_seconds))
@@ -313,10 +397,10 @@ def issue_temp_token(db_path: str, user_id: int, allowed_device_ids,
     with _connect(db_path) as c:
         cur = c.execute(
             "INSERT INTO temp_tokens(token_hash,token_prefix,user_id,allowed_device_ids,"
-            "duration_seconds,created_at,expires_at,revoked_at,last_used_at,ip_created) "
-            "VALUES(?,?,?,?,?,?,?,NULL,NULL,?)",
+            "duration_seconds,created_at,expires_at,revoked_at,last_used_at,ip_created,permissions) "
+            "VALUES(?,?,?,?,?,?,?,NULL,NULL,?,?)",
             (token_hash, token_prefix, int(user_id), allowed_json, int(duration_seconds),
-             created_at, expires_at, ip_created or ""),
+             created_at, expires_at, ip_created or "", permissions_json),
         )
         tid = cur.lastrowid
     return tid, token, token_prefix, expires_at
@@ -335,6 +419,8 @@ def get_temp_token_by_hash(db_path: str, token_hash: str) -> dict | None:
             d["allowed_device_ids"] = [str(x) for x in devices] if isinstance(devices, list) else []
         except (ValueError, TypeError):
             d["allowed_device_ids"] = []
+        # 旧库未补列时 .get 得 None → []（无权限 fail-closed），不抛 KeyError
+        d["permissions"] = parse_permissions(d.get("permissions"))
     return d
 
 
@@ -364,7 +450,7 @@ def list_temp_tokens(db_path: str, user_id: int) -> list[dict]:
     with _connect(db_path) as c:
         cur = c.execute(
             "SELECT id,token_prefix,created_at,expires_at,duration_seconds,allowed_device_ids,"
-            "revoked_at,last_used_at,ip_created FROM temp_tokens WHERE user_id=? "
+            "revoked_at,last_used_at,ip_created,permissions FROM temp_tokens WHERE user_id=? "
             "ORDER BY created_at DESC, id DESC",
             (user_id,),
         )
@@ -380,7 +466,7 @@ def list_temp_tokens(db_path: str, user_id: int) -> list[dict]:
             "id": r[0], "token_prefix": r[1], "created_at": r[2], "expires_at": r[3],
             "duration_seconds": r[4], "allowed_device_ids": devices,
             "device_count": len(devices), "revoked_at": r[6], "last_used_at": r[7],
-            "ip_created": r[8],
+            "ip_created": r[8], "permissions": parse_permissions(r[9]),
         }
         status = temp_token_status(item, now)
         remaining = 0
@@ -393,6 +479,41 @@ def list_temp_tokens(db_path: str, user_id: int) -> list[dict]:
         item["remaining_seconds"] = remaining
         out.append(item)
     return out
+
+
+def update_temp_token_permissions(db_path: str, token_id: int, user_id: int,
+                                  permissions) -> dict | None:
+    """修改本人名下 active 临时 token 的权限开关（原子 CAS）。
+
+    - 入参经 parse_permissions 净化；为空 → None（fail-closed 兜底，不写库）。
+    - 仅 id + user_id 匹配、未撤销（revoked_at IS NULL）、未过期（expires_at > now）可改；
+      rowcount != 1 → None（不存在/非本人/已撤销/已过期一律 None，不区分原因）。
+    - 只改 permissions 一列，不动 expires_at/created_at/allowed_device_ids/
+      token_hash/token_prefix/last_used_at/revoked_at。
+    - 成功返回 {"id","permissions","expires_at","revoked_at"}（permissions 规范化 list）。
+    """
+    perms = parse_permissions(permissions)
+    if not perms:
+        return None
+    now = now_iso()
+    with _connect(db_path) as c:
+        cur = c.execute(
+            "UPDATE temp_tokens SET permissions=? "
+            "WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at > ?",
+            (json.dumps(perms, ensure_ascii=False), int(token_id), int(user_id), now),
+        )
+        if cur.rowcount != 1:
+            return None
+        row = c.execute(
+            "SELECT id,permissions,expires_at,revoked_at FROM temp_tokens WHERE id=? AND user_id=?",
+            (int(token_id), int(user_id)),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "id": row[0], "permissions": parse_permissions(row[1]),
+        "expires_at": row[2], "revoked_at": row[3],
+    }
 
 
 def revoke_temp_token(db_path: str, token_id: int, user_id: int) -> str | None:

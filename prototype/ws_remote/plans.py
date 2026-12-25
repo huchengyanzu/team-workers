@@ -21,7 +21,7 @@ class Plans:
             if record["state"] != "running" and now >= record["deadline"]:
                 del self.records[key]
 
-    def preview(self, owner, body):
+    def preview(self, owner, body, allowed_device_ids=None):
         self.prune()
         live = [p for p in self.records.values() if p["state"] in ("pending", "running")]
         if len(live) >= 256 or sum(p["owner"] == owner for p in live) >= 16:
@@ -30,6 +30,10 @@ class Plans:
         if not isinstance(items, list) or not 1 <= len(items) <= 32:
             return 400, {"error": "expected 1 to 32 operations"}
         devices = {d["device_id"]: d for d in self.hub.list_devices(owner)}
+        if allowed_device_ids is not None:
+            # 越权设备等同于不存在：下方统一 404 device not found
+            allowed = set(allowed_device_ids)
+            devices = {k: v for k, v in devices.items() if k in allowed}
         scope = []
         for row in items:
             if not isinstance(row, dict) or set(row) - {
@@ -74,11 +78,16 @@ class Plans:
             public["expires_in"] = max(0, round(record["deadline"] - time.monotonic()))
         return dict(public, results=results, summary=dict(Counter(item["state"] for item in results)))
 
-    def access(self, owner, plan_id, decision=None):
+    def access(self, owner, plan_id, decision=None, allowed_device_ids=None):
         self.prune()
         record = self.records.get(plan_id)
         if not record or record["owner"] != owner:
             return 404, {"error": "plan missing or expired"}
+        if allowed_device_ids is not None:
+            allowed = set(allowed_device_ids)
+            if any(item["device_id"] not in allowed for item in record["items"]):
+                # 计划含越权设备：整单按不存在处理（GET/确认/取消一律 404，only 也绕不过）
+                return 404, {"error": "plan missing or expired"}
         if decision is None:
             return 200, self.snapshot(record)
         if record["state"] != "pending":

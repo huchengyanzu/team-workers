@@ -103,6 +103,8 @@ class AuthScope:
     allowed_device_ids: frozenset[str]
     expires_at: str
     issued_at: str
+    # 该枚临时 Token 已开启的权限组（fail-closed：缺省为空 = 无任何能力）
+    permissions: frozenset[str] = frozenset()
 
     def allows(self, device_id: str) -> bool:
         return device_id in self.allowed_device_ids
@@ -703,11 +705,22 @@ class HttpApi:
     _DUMMY_TEMP_DIGEST = hashlib.sha256(b"tw_invalid_dummy_digest").hexdigest()
     # 按小时授权，一位小数：0.5=30 分钟、0.1=6 分钟；零时长由 _parse_hours 拒绝
     _HOURS_RE = re.compile(r"^(?:0|[1-9][0-9]*)(\.[0-9])?$")
-    # 临时 token 早期总闸白名单中的 GET 路径（fail-closed）
-    _TEMP_TOKEN_GET_PATHS = frozenset((
-        "/api/session", "/api/overview", "/api/devices",
-        "/api/logs", "/api/log-actions",
-    ))
+    # 临时 token 总闸规则表：权限组 → 允许的 (method, 路径)。fail-closed，未列出即拒绝。
+    # 尾缀 "/*" 表示「必须带 /<id> 后缀」，不会命中无 id 的集合路径。
+    _PERMISSION_RULES = (
+        ("basic", (("GET", "/api/overview"), ("GET", "/api/devices"),
+                   ("GET", "/api/logs"), ("GET", "/api/log-actions"),
+                   ("POST", "/api/tasks"), ("GET", "/api/tasks/*"))),
+        ("transfer", (("POST", "/api/transfer"), ("GET", "/api/transfers"),
+                      ("POST", "/api/transfers"), ("GET", "/api/transfers/*"),
+                      ("POST", "/api/transfers/*"))),
+        ("workflow", (("POST", "/api/work/preview"), ("GET", "/api/work"),
+                      ("POST", "/api/work"), ("GET", "/api/work/*"),
+                      ("POST", "/api/work/*"), ("GET", "/work.html"))),
+        ("plans", (("POST", "/api/plans"), ("GET", "/api/plans/*"),
+                   ("POST", "/api/plans/*"))),
+        ("windesk", (("POST", "/api/windesk"),)),
+    )
 
     def __init__(self, hub: Hub, db_path: str, control_token: str,
                  secure_cookie: bool = False, trusted_proxies=DEFAULT_TRUSTED_PROXIES):
@@ -759,6 +772,7 @@ class HttpApi:
                         temp_token_id=row["id"], user_id=u["id"],
                         allowed_device_ids=frozenset(row.get("allowed_device_ids") or ()),
                         expires_at=row["expires_at"], issued_at=row.get("created_at") or "",
+                        permissions=frozenset(row.get("permissions") or ()),
                     )
                     US.touch_temp_token_last_used(self.db_path, row["id"])
                     return u, "temp_token", None, scope
@@ -840,19 +854,40 @@ class HttpApi:
             owned.update(r[0] for r in rows)
         return owned
 
-    def _temp_token_allowed(self, method: str, path: str) -> bool:
-        """早期总闸白名单（fail-closed）：临时 token 仅放行受限控制 API。
+    @classmethod
+    def _permission_for(cls, method: str, path: str) -> str | None:
+        """把 (method, path) 归到权限组；未列入规则表返回 None（= 永远拒绝）。"""
+        for group, rules in cls._PERMISSION_RULES:
+            for rule_method, rule_path in rules:
+                if method != rule_method:
+                    continue
+                if rule_path.endswith("/*"):
+                    # 必须带 "/" 后缀：/api/tasks/* → 只匹配 /api/tasks/<id>，不匹配 /api/tasks
+                    if path.startswith(rule_path[:-1]):
+                        return group
+                elif path == rule_path:
+                    return group
+        return None
 
-        仅：GET session/overview/devices/logs/log-actions、POST tasks、GET tasks/{id}。
-        其余路径（管理台、temp-tokens 管理、transfers/work/plans/windesk 等）一律拒绝。
+    def _temp_token_allowed(self, method: str, path: str,
+                            scope: AuthScope | None = None) -> bool:
+        """临时 token 总闸（fail-closed）：按该枚 token 已开启的权限组判定。
+
+        GET /api/session 恒放行（临时 token 需要能查询自身权限与到期时间）。
+        方法名保持不变，便于既有测试 patch.object 覆盖。
         """
-        if method == "GET" and path in self._TEMP_TOKEN_GET_PATHS:
+        if method == "GET" and path == "/api/session":
             return True
-        if method == "POST" and path == "/api/tasks":
-            return True
-        if method == "GET" and path.startswith("/api/tasks/"):
-            return True
-        return False
+        group = self._permission_for(method, path)
+        if group is None:
+            return False
+        perms = scope.permissions if scope is not None else frozenset()
+        return group in perms
+
+    @staticmethod
+    def _scope_device_ids(scope: AuthScope | None) -> list[str] | None:
+        """临时 token 的设备白名单；会话/主 token 返回 None（= 不做额外收敛）。"""
+        return sorted(scope.allowed_device_ids) if scope is not None else None
 
     def _static(self, name: str) -> Response:
         allowed = {"login.html", "admin.html", "work.html", "theme.css", "favicon.png"}
@@ -1052,14 +1087,18 @@ class HttpApi:
         owner_id = user["id"]
         audit = partial(self.hub.audit.log, actor=actor, actor_id=owner_id, ip=src_ip)
 
-        # 早期总闸（fail-closed 白名单）：临时 token 仅限受限控制 API，
+        # 总闸（fail-closed）：临时 token 只能访问其已开启权限组覆盖的路径，
         # 必须在 /api/transfers、/api/work、/api/plans、/api/transfer、/api/windesk
-        # 以及管理台等全部分支之前拦截。
-        if scope is not None and not self._temp_token_allowed(method, path):
+        # 以及管理台等全部分支之前拦截。403 不写业务审计。
+        if scope is not None and not self._temp_token_allowed(method, path, scope):
             if path.startswith("/api/admin/") or path == "/admin.html":
                 return json_resp(403, {"error": "管理台操作请用会话登录"})
             if path.startswith("/api/temp-tokens"):
                 return json_resp(403, {"error": "请用管理台登录后管理临时 Token"})
+            group = self._permission_for(method, path)
+            if group is not None:
+                return json_resp(403, {
+                    "error": "该临时 Token 未开启「%s」权限" % US.TEMP_PERMISSION_LABELS[group]})
             return json_resp(403, {"error": "临时 Token 无权访问该接口"})
 
         if method == "POST" and path == "/api/logout" and session:
@@ -1096,6 +1135,7 @@ class HttpApi:
                     "scoped": True,
                     "expires_at": scope.expires_at,
                     "device_count": len(scope.allowed_device_ids),
+                    "permissions": US.ordered_permissions(scope.permissions),
                 })
             return json_resp(200, data)
         if method == "GET" and path == "/work.html":
@@ -1103,16 +1143,22 @@ class HttpApi:
         if path == "/api/transfers" or path.startswith("/api/transfers/"):
             if method == "POST" and via == "session" and headers.get("x-work-request") != "1":
                 return json_resp(403, {"error": "missing work request header"})
-            status, result = self.hub.file_jobs.route(owner_id, method, path, body)
-            if method == "POST":
+            status, result = self.hub.file_jobs.route(
+                owner_id, method, path, body,
+                allowed_device_ids=self._scope_device_ids(scope))
+            # 临时 Token 的 404（越权与"不存在"同形）不落业务审计；session/主 token 行为不变
+            if method == "POST" and not (scope is not None and status == 404):
                 audit("transfer_job", target=result.get("id", "-"), target_owner_id=owner_id,
                       result="ok" if status == 200 else "fail", detail=path[:100])
             return json_resp(status, result)
         if path == "/api/work" or path.startswith("/api/work/"):
             if method == "POST" and via == "session" and headers.get("x-work-request") != "1":
                 return json_resp(403, {"error": "missing work request header"})
-            status, result = self.hub.workflows.route(owner_id, method, path, query, body)
-            if method == "POST":
+            status, result = self.hub.workflows.route(
+                owner_id, method, path, query, body,
+                allowed_device_ids=self._scope_device_ids(scope))
+            # 临时 Token 的 404（越权与"不存在"同形）不落业务审计；session/主 token 行为不变
+            if method == "POST" and not (scope is not None and status == 404):
                 audit("workflow", target=result.get("id", "-"), target_owner_id=owner_id,
                       result="ok" if status == 200 else "fail", detail=path[:100])
             return json_resp(status, result)
@@ -1131,16 +1177,22 @@ class HttpApi:
         if path == "/api/temp-tokens" and method == "POST":
             if via != "session":
                 return json_resp(403, {"error": "请用管理台登录后管理临时 Token"})
-            duration, err = self._parse_hours(body.get("hours"))
-            if err:
-                audit("temp_token_issued", target="-", result="reject", detail=err)
-                return json_resp(400, {"error": err})
             device_ids = body.get("device_ids")
             if (not isinstance(device_ids, list) or not device_ids
                     or any(type(x) is not str or not x or len(x) > 128 for x in device_ids)):
                 audit("temp_token_issued", target="-", result="reject",
                       detail="invalid device_ids")
                 return json_resp(400, {"error": "device_ids 格式不正确"})
+            perms, perr = US.normalize_permissions(body.get("permissions"))
+            if perr:
+                audit("temp_token_issued", target="-", result="reject",
+                      detail="empty permissions" if perr == US.PERM_EMPTY_ERR
+                      else "invalid permissions")
+                return json_resp(400, {"error": perr})
+            duration, err = self._parse_hours(body.get("hours"))
+            if err:
+                audit("temp_token_issued", target="-", result="reject", detail=err)
+                return json_resp(400, {"error": err})
             ids = sorted(set(device_ids))
             owned = self._owned_device_ids(owner_id, ids)
             if len(owned) != len(ids):
@@ -1149,15 +1201,17 @@ class HttpApi:
                       detail="duration_s=%d count=%d ip=%s" % (duration, len(ids), src_ip))
                 return json_resp(404, {"error": "设备不存在"})
             tid, token, _prefix, expires_at = US.issue_temp_token(
-                self.db_path, owner_id, ids, duration, ip_created=src_ip)
+                self.db_path, owner_id, ids, duration, ip_created=src_ip,
+                permissions=perms)
             audit("temp_token_issued", target="temp_token#%s" % tid,
-                  detail="devices=%s duration_s=%d expires=%s count=%d ip=%s" % (
-                      ",".join(ids), duration, expires_at, len(ids), src_ip),
+                  detail="devices=%s duration_s=%d expires=%s count=%d ip=%s permissions=%s" % (
+                      ",".join(ids), duration, expires_at, len(ids), src_ip,
+                      ",".join(perms)),
                   result="ok")
             return json_resp(200, {
                 "ok": True, "id": tid, "control_token": token,
                 "expires_at": expires_at, "duration_seconds": duration,
-                "device_count": len(ids),
+                "device_count": len(ids), "permissions": perms,
                 "hint": "临时 Token 仅显示这一次，请立即保存",
             }, {"Cache-Control": "no-store"})
         if path == "/api/temp-tokens" and method == "GET":
@@ -1190,6 +1244,49 @@ class HttpApi:
                 return json_resp(404, {"error": "temp token not found"})
             audit("temp_token_revoked", target="temp_token#%d" % tid, result="ok")
             return json_resp(200, {"ok": True, "id": tid, "revoked_at": revoked_at})
+        if path.startswith("/api/temp-tokens/") and method == "PATCH":
+            # 权限动态可变：仅本人会话、仅 active token，只改 permissions；
+            # 不改 expires_at / 设备清单 / 明文 Token。下一请求即按新权限判定。
+            if via != "session":
+                return json_resp(403, {"error": "请用管理台登录后管理临时 Token"})
+            seg = path.split("/")
+            if len(seg) != 4 or not seg[3].isdigit():
+                return json_resp(400, {"error": "invalid temp token id"})
+            tid = int(seg[3])
+            try:
+                with closing(sqlite3.connect(self.db_path)) as c, c:
+                    row = c.execute(
+                        "SELECT user_id,permissions,revoked_at,expires_at "
+                        "FROM temp_tokens WHERE id=?", (tid,),
+                    ).fetchone()
+            except sqlite3.Error:
+                row = None
+            if row is None:
+                return json_resp(404, {"error": "temp token not found"})
+            if row[0] != owner_id:
+                audit("temp_token_permissions_update_denied", target="temp_token#%d" % tid,
+                      result="fail", detail="非本人修改临时 Token 权限被拒绝")
+                return json_resp(403, {"error": "只能修改自己的临时 Token"})
+            if set(body) - {"permissions"}:
+                return json_resp(400, {"error": "仅支持修改 permissions"})
+            perms, perr = US.normalize_permissions(body.get("permissions"))
+            if perr:
+                return json_resp(400, {"error": perr})
+            if US.temp_token_status(
+                    {"revoked_at": row[2], "expires_at": row[3]}, now_iso()) != "active":
+                return json_resp(409, {"error": "临时 Token 已撤销或已过期，无法修改权限"})
+            updated = US.update_temp_token_permissions(self.db_path, tid, owner_id, perms)
+            if updated is None:
+                # 并发窗口：查完到写之间被撤销/过期
+                return json_resp(409, {"error": "临时 Token 已撤销或已过期，无法修改权限"})
+            old = US.ordered_permissions(US.parse_permissions(row[1]))
+            audit("temp_token_permissions_updated", target="temp_token#%d" % tid,
+                  detail="old=%s new=%s" % (",".join(old) or "-", ",".join(perms) or "-"),
+                  result="ok")
+            return json_resp(200, {
+                "ok": True, "id": tid, "permissions": updated["permissions"],
+                "expires_at": updated["expires_at"], "status": "active",
+            }, {"Cache-Control": "no-store"})
         if method == "POST" and path == "/api/admin/devices":
             name = str(body.get("display_name", "")).strip()[:128]
             if not name:
@@ -1255,21 +1352,31 @@ class HttpApi:
             return (json_resp(200, {"ok": True}) if ok
                     else json_resp(404, {"error": "device not found"}))
         if path == "/api/plans" and method == "POST":
-            status, result = self.plans.preview(owner_id, body)
-            audit("plan_preview", target=result.get("plan_id", "-"), target_owner_id=owner_id,
-                  result="ok" if status == 200 else "fail", detail=result.get("digest", ""))
+            status, result = self.plans.preview(
+                owner_id, body, allowed_device_ids=self._scope_device_ids(scope))
+            # 临时 Token 的 404（越权与"不存在"同形）不落业务审计；session/主 token 行为不变
+            if not (scope is not None and status == 404):
+                audit("plan_preview", target=result.get("plan_id", "-"), target_owner_id=owner_id,
+                      result="ok" if status == 200 else "fail", detail=result.get("digest", ""))
             return json_resp(status, result)
         if path.startswith("/api/plans/") and method in ("GET", "POST"):
             plan_id = path[len("/api/plans/"):]
-            status, result = self.plans.access(owner_id, plan_id, body if method == "POST" else None)
-            if method == "POST":
+            status, result = self.plans.access(
+                owner_id, plan_id, body if method == "POST" else None,
+                allowed_device_ids=self._scope_device_ids(scope))
+            # 临时 Token 的 404（越权与"不存在"同形）不落业务审计；session/主 token 行为不变
+            if method == "POST" and not (scope is not None and status == 404):
                 audit("plan_decision", target=plan_id[:64], target_owner_id=owner_id,
                       result="ok" if status == 200 else "fail", detail=result.get("state", "rejected"))
             return json_resp(status, result)
         if method == "POST" and path == "/api/windesk":
-            if via != "token":
+            if via not in ("token", "temp_token"):
                 return json_resp(403, {"error": "control token required"})
             device_id = body.get("device_id")
+            # 临时 token：越权/停用设备按不存在处理，先于参数校验（不泄露设备存在性）
+            if scope is not None and (not isinstance(device_id, str)
+                                      or not self._check_device_access(user, scope, device_id)):
+                return json_resp(404, {"error": "device not found"})
             arguments = body.get("arguments")
             if not isinstance(device_id, str) or len(device_id) > 128 or not valid_windesk(arguments):
                 return json_resp(400, {"error": "invalid WinDesk request"})
@@ -1280,6 +1387,9 @@ class HttpApi:
             return json_resp(status, result)
         if method == "POST" and path == "/api/transfer":
             device_id = str(body.get("device_id", ""))[:128]
+            # 临时 token：越权/停用设备按不存在处理，先于参数校验（不泄露设备存在性）
+            if scope is not None and not self._check_device_access(user, scope, device_id):
+                return json_resp(404, {"error": "device not found"})
             arguments = body.get("arguments")
             if not isinstance(arguments, dict) or arguments.get("op") not in (
                     "stat", "read", "begin", "append", "commit", "scan", "mkdir"):

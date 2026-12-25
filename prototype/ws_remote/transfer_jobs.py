@@ -50,6 +50,22 @@ def public(job):
     return {k: v for k, v in job.items() if not k.startswith("_")}
 
 
+def job_devices(job):
+    """A job touches exactly these devices: source + target device ids."""
+    return {
+        d["device_id"]
+        for d in (job.get("source"), job.get("target"))
+        if isinstance(d, dict) and isinstance(d.get("device_id"), str)
+    }
+
+
+def in_scope(job, allowed_device_ids):
+    """allowed_device_ids=None keeps the pre-0.9.0 behaviour (no extra narrowing)."""
+    if allowed_device_ids is None:
+        return True
+    return job_devices(job) <= set(allowed_device_ids)
+
+
 def stun_url():
     """Only a deployment-supplied STUN endpoint may be advertised to peers."""
     url = os.environ.get("TW_STUN_URL", "").strip()
@@ -249,8 +265,12 @@ class TransferJobs:
         )
         return rows[0][0] if rows else None
 
-    def submit(self, owner, body):
+    def submit(self, owner, body, allowed_device_ids=None):
         devices = self.hub.list_devices(owner)
+        if allowed_device_ids is not None:
+            # 越权设备等同于不存在：endpoint() 抛「设备不存在…」，与设备不存在同形
+            allowed = set(allowed_device_ids)
+            devices = [d for d in devices if d["device_id"] in allowed]
         source = endpoint(body.get("source"), devices)
         targets = body.get("targets")
         if not isinstance(targets, list) or not 1 <= len(targets) <= 32:
@@ -342,26 +362,36 @@ class TransferJobs:
         self.start()
         return jobs
 
-    def route(self, owner, method, path, body):
+    def route(self, owner, method, path, body, allowed_device_ids=None):
         parts = path.strip("/").split("/")[2:]
         if method == "POST" and not isinstance(body, dict):
             return 400, {"error": "invalid request"}
         try:
             if not parts:
                 if method == "POST":
-                    return 200, {"transfers": [public(j) for j in self.submit(owner, body)]}
+                    return 200, {"transfers": [
+                        public(j) for j in self.submit(
+                            owner, body, allowed_device_ids=allowed_device_ids)]}
                 if method == "GET":
+                    limit = 100 if allowed_device_ids is None else 500
                     rows = self.hub._q(
-                        "SELECT payload FROM transfer_jobs WHERE owner=? ORDER BY updated DESC,rowid DESC LIMIT 100",
+                        "SELECT payload FROM transfer_jobs WHERE owner=? "
+                        "ORDER BY updated DESC,rowid DESC LIMIT %d" % limit,
                         (owner,),
                     )
-                    return 200, {"transfers": [public(json.loads(r[0])) for r in rows]}
+                    jobs = [json.loads(r[0]) for r in rows]
+                    if allowed_device_ids is not None:
+                        jobs = [j for j in jobs if in_scope(j, allowed_device_ids)][:100]
+                    return 200, {"transfers": [public(j) for j in jobs]}
             if parts:
                 rows = self.hub._q(
                     "SELECT payload FROM transfer_jobs WHERE owner=? AND id=?", (owner, parts[0])
                 )
                 if rows:
                     j = self.live.get(parts[0]) or json.loads(rows[0][0])
+                    if not in_scope(j, allowed_device_ids):
+                        # 越权任务与不存在同形，且先于任何状态机分支（不改状态）
+                        return 404, {"error": "transfer not found"}
                     if len(parts) == 1 and method == "GET":
                         return 200, public(j)
                     if len(parts) == 2 and method == "POST":

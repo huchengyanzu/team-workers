@@ -60,6 +60,22 @@ def report(run):
     }
 
 
+def run_devices(run):
+    """Every device a run touches (union of all steps)."""
+    return {
+        s["device_id"]
+        for s in run.get("steps") or []
+        if isinstance(s, dict) and isinstance(s.get("device_id"), str)
+    }
+
+
+def in_scope(run, allowed_device_ids):
+    """allowed_device_ids=None keeps the pre-0.9.0 behaviour (no extra narrowing)."""
+    if allowed_device_ids is None:
+        return True
+    return run_devices(run) <= set(allowed_device_ids)
+
+
 class Workflows:
     def __init__(self, hub):
         self.hub = hub
@@ -123,36 +139,93 @@ class Workflows:
                 (run["owner"], run["updated"], run["id"], event, detail),
             )
 
-    def route(self, owner, method, path, query, body):
+    def events(self, owner, after, allowed_device_ids=None):
+        """Event stream cursor. allowed_device_ids=None keeps the original SQL exactly.
+
+        With a device whitelist: presence events (subject = device id) are visible when
+        that device is in scope; run events are visible when every step of that run is in
+        scope; unknown subjects are hidden. ``cursor`` always moves to the highest scanned
+        seq so the client neither stalls nor re-reads forever.
+        """
+        def select(after_seq):
+            return self.hub._q(
+                """SELECT seq,stamp,subject,kind,detail FROM workflow_events
+                                 WHERE owner=? AND seq>? ORDER BY seq LIMIT 100""",
+                (owner, after_seq),
+            )
+
+        if allowed_device_ids is None:
+            rows = select(after)
+            return {
+                "events": [
+                    dict(zip(("seq", "stamp", "subject", "kind", "detail"), r)) for r in rows
+                ],
+                "cursor": rows[-1][0] if rows else after,
+            }
+        allowed = set(allowed_device_ids)
+        cursor, visible = after, []
+        for _ in range(5):
+            rows = select(cursor)
+            if not rows:
+                break
+            batch_max = rows[-1][0]
+            runs_visible = set()
+            # Only run ids need a lookup; device ids are decided by the whitelist alone.
+            runs_checked = {r[2] for r in rows if r[2] not in allowed}
+            for i in range(0, len(runs_checked), 500):
+                chunk = list(runs_checked)[i:i + 500]
+                found = self.hub._q(
+                    "SELECT payload FROM workflow_runs WHERE owner=? AND id IN (%s)"
+                    % ",".join("?" for _ in chunk),
+                    (owner, *chunk),
+                )
+                for (payload,) in found:
+                    run = json.loads(payload)
+                    if in_scope(run, allowed):
+                        runs_visible.add(run["id"])
+            cursor = batch_max
+            for r in rows:
+                if r[2] in allowed or r[2] in runs_visible:
+                    visible.append(
+                        dict(zip(("seq", "stamp", "subject", "kind", "detail"), r))
+                    )
+                    if len(visible) >= 100:
+                        # Truncated mid-batch: resume right after the last returned event.
+                        cursor = r[0]
+                        break
+            if len(visible) >= 100 or len(rows) < 100:
+                break
+        return {"events": visible, "cursor": cursor}
+
+    def route(self, owner, method, path, query, body, allowed_device_ids=None):
         try:
             if path == "/api/work/preview" and method == "POST":
-                return self.submit(owner, body, preview=True)
+                return self.submit(owner, body, preview=True,
+                                   allowed_device_ids=allowed_device_ids)
             if path == "/api/work":
                 if method == "GET":
+                    limit = 100 if allowed_device_ids is None else 500
                     rows = self.hub._q(
-                        "SELECT payload FROM workflow_runs WHERE owner=? ORDER BY updated DESC LIMIT 100",
+                        "SELECT payload FROM workflow_runs WHERE owner=? "
+                        "ORDER BY updated DESC LIMIT %d" % limit,
                         (owner,),
                     )
-                    return 200, {"runs": [summary(json.loads(r[0])) for r in rows]}
+                    runs = [json.loads(r[0]) for r in rows]
+                    if allowed_device_ids is not None:
+                        runs = [run for run in runs if in_scope(run, allowed_device_ids)][:100]
+                    return 200, {"runs": [summary(run) for run in runs]}
                 if method == "POST":
-                    return self.submit(owner, body)
+                    return self.submit(owner, body, allowed_device_ids=allowed_device_ids)
             if path == "/api/work/events" and method == "GET":
                 after = number(int(query.get("after", ["0"])[0]), 0, 2**63 - 1)
-                rows = self.hub._q(
-                    """SELECT seq,stamp,subject,kind,detail FROM workflow_events
-                                     WHERE owner=? AND seq>? ORDER BY seq LIMIT 100""",
-                    (owner, after),
-                )
-                return 200, {
-                    "events": [
-                        dict(zip(("seq", "stamp", "subject", "kind", "detail"), r)) for r in rows
-                    ],
-                    "cursor": rows[-1][0] if rows else after,
-                }
+                return 200, self.events(owner, after, allowed_device_ids)
             rid = path.removeprefix("/api/work/")
             rows = self.hub._q("SELECT payload FROM workflow_runs WHERE id=? AND owner=?", (rid, owner))
             if rows:
                 run = self.active.get(rid) or json.loads(rows[0][0])
+                if not in_scope(run, allowed_device_ids):
+                    # 越权 run 与不存在同形，先于 method 分支（cancel 也不改状态/不写事件）
+                    return 404, {"error": "workflow not found"}
                 if method == "GET":
                     return 200, report(run)
                 if method == "POST" and body == {"action": "cancel"}:
@@ -166,7 +239,7 @@ class Workflows:
             return 400, {"error": str(exc)[:200]}
         return 404, {"error": "workflow not found"}
 
-    def submit(self, owner, body, *, preview=False):
+    def submit(self, owner, body, *, preview=False, allowed_device_ids=None):
         if not isinstance(body, dict) or set(body) - {
             "name",
             "key",
@@ -186,6 +259,8 @@ class Workflows:
             existing = json.loads(prior[0][0])
             if digest != existing["digest"]:
                 return 409, {"error": "request key reused with different data"}
+            if not in_scope(existing, allowed_device_ids):
+                return 404, {"error": "workflow not found"}
             return 200, report(existing)
         if sum(r["owner"] == owner for r in self.active.values()) >= 64:
             return 429, {"error": "too many active workflows"}
@@ -242,6 +317,9 @@ class Workflows:
             if when not in ("success", "failure", "always") or (when == "failure" and not after):
                 raise ValueError("invalid dependency condition")
             known.add(sid)
+            if allowed_device_ids is not None and did not in set(allowed_device_ids):
+                # 越权设备与设备不存在同形；此处尚未写任何 run/event
+                return 404, {"error": "device missing or disabled"}
             target = self.target(owner, did, recipe)
             if not target:
                 return 404, {"error": "device missing or disabled"}
