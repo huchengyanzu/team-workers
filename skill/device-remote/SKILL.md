@@ -45,6 +45,7 @@ python3 scripts/remote.py register-confirm user@example.com <6位验证码> 'Str
 - HTTPS 依赖 Python 或系统提供的 OpenSSL。**Windows 推荐 Python 3.13+（OpenSSL 3.5.x）或 Anaconda Python（3.11.15 + OpenSSL 3.5.5）**；用 `python -c "import ssl; print(ssl.OPENSSL_VERSION)"` 确认。不要降级到 OpenSSL 3.0.x（`libssl-3.dll`），那是已知会随机握手失败的栈。
 - 设备端官方单文件程序已内置 OpenSSL 3.5.5（Windows 随包 `libssl-3-x64.dll` / `libcrypto-3-x64.dll`），无需单独安装或删除 DLL；自编译时必须用 Anaconda Python 并带上这两个 DLL。
 - 典型失败：`ConnectionResetError [WinError 64/10054]`、`ssl.SSLError`、`Tunnel connection failed: 502`、设备持续 offline。先查 OpenSSL 版本，再查网络/代理是否放行 `hub.example.com:443`；代理拦截该域名时任何版本都连不上。
+- 遇到代理/沙箱返回的 403（如 `403 Forbidden`、`CONNECT tunnel failed, response 403`、提示 host 未放行）时，请求尚未到达服务端：先引导用户在当前运行环境的出站白名单中放行当前 hub 域名，不要误判为服务端故障或 token 问题。
 - token 错误是 401、设备离线是 409；出现上述 TLS/网络报错时不要误判为 token 问题。
 
 ## 跨平台命令
