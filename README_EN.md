@@ -58,6 +58,7 @@ then enter the server address (`wss://<your-domain>/ws`), device ID and device k
 ## Security model
 
 - **Control token**: one per user; you can only control devices under your own account. Other users' devices return 404.
+- **Temporary control tokens**: limited to chosen devices, hours and permissions. Expiry or revocation also stops their queued work. See [temporary tokens](docs/temp-tokens.md) (Chinese).
 - **Device key**: shown only once at creation or reset; never written to disk or logs. It is a different credential from the control token.
 - **Command grading**: green (read-only) runs directly; yellow (write/overwrite) requires prior notice; red (delete / system paths / irreversible) requires explicit second confirmation.
 - **No silent offline**: an offline device is always reported as offline, never faked with a result.

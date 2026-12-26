@@ -43,7 +43,6 @@ import time
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -141,6 +140,8 @@ class Response:
     body: bytes = b""
     ctype: str = "application/json; charset=utf-8"
     headers: dict = field(default_factory=dict)
+    # 大文件只记录路径，发送时分块读取，不整包进内存
+    file: Path | None = None
 
 
 def json_resp(status: int, obj, headers: dict | None = None) -> Response:
@@ -291,6 +292,13 @@ class Hub:
     def _q(self, sql: str, args=()):
         with closing(sqlite3.connect(self.db_path)) as c, c:
             return c.execute(sql, args).fetchall()
+
+    def log_temp_token_stop(self, owner_id: int, token_id: int, target: str) -> None:
+        """来源 token 失效，后台任务停止继续下发时留痕。"""
+        user = US.get_by_id(self.db_path, owner_id)
+        self.audit.log("temp_token_job_stopped", actor=user["username"] if user else "-",
+                       actor_id=owner_id, target=target, target_owner_id=owner_id,
+                       detail=US.temp_token_detail(token_id), result="blocked")
 
     def _x(self, sql: str, args=()):
         with closing(sqlite3.connect(self.db_path)) as c, c:
@@ -708,9 +716,10 @@ class HttpApi:
     # 临时 token 总闸规则表：权限组 → 允许的 (method, 路径)。fail-closed，未列出即拒绝。
     # 尾缀 "/*" 表示「必须带 /<id> 后缀」，不会命中无 id 的集合路径。
     _PERMISSION_RULES = (
+        # basic 只读且不含任务输出；命令与 file_* 工具能取得设备登录用户的全部能力，单列 exec
         ("basic", (("GET", "/api/overview"), ("GET", "/api/devices"),
-                   ("GET", "/api/logs"), ("GET", "/api/log-actions"),
-                   ("POST", "/api/tasks"), ("GET", "/api/tasks/*"))),
+                   ("GET", "/api/logs"), ("GET", "/api/log-actions"))),
+        ("exec", (("POST", "/api/tasks"), ("GET", "/api/tasks/*"))),
         ("transfer", (("POST", "/api/transfer"), ("GET", "/api/transfers"),
                       ("POST", "/api/transfers"), ("GET", "/api/transfers/*"),
                       ("POST", "/api/transfers/*"))),
@@ -926,22 +935,37 @@ class HttpApi:
             ctype = "application/zip"
         else:
             ctype = "application/octet-stream"
-        size = path.stat().st_size
-        return Response(200, path.read_bytes(), ctype, {
+        return Response(200, b"", ctype, {
             "Content-Disposition": 'attachment; filename="%s"' % name,
-            "Content-Length": str(size),
             "Cache-Control": "public, max-age=300",
-        })
+        }, file=path)
 
     # ---------- 请求入口 ----------
     async def handle(self, reader, writer) -> None:
         try:
+            resp, head_only = await self._respond(reader, writer)
+            if resp is not None:
+                await self._send(writer, resp, head_only=head_only)
+        except Exception:
+            # 响应头可能已发出，不能再补 500；直接断开，客户端按 Content-Length 识别不完整
+            writer.transport.abort()
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _respond(self, reader, writer) -> tuple[Response | None, bool]:
+        """读取并处理一个请求；返回 (响应, 是否 HEAD)。空请求返回 None。"""
+        method = ""
+        try:
             line = (await asyncio.wait_for(reader.readline(), timeout=10)).decode("utf-8", "replace").strip()
             if not line:
-                return
+                return None, False
             parts = line.split()
             if len(parts) < 2:
-                return
+                return None, False
             method, target = parts[0].upper(), parts[1]
             headers: dict[str, str] = {}
             while True:
@@ -968,29 +992,50 @@ class HttpApi:
                 resp = await self.route(method, u.path, parse_qs(u.query), body,
                                         headers, parse_cookies(headers.get("cookie", "")),
                                         peer_ip=peer[0] if peer else "")
-            self._write(writer, resp)
         except Exception as exc:
-            self._write(writer, json_resp(500, {"error": str(exc)}))
-        finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            resp = json_resp(500, {"error": str(exc)})
+        return resp, method == "HEAD"
 
-    def _write(self, writer, resp: Response) -> None:
+    _SEND_CHUNK = 256 * 1024
+    _SEND_TIMEOUT = 60  # 单块写出上限：对端停止接收时释放连接与文件句柄
+
+    async def _send(self, writer, resp: Response, *, head_only: bool = False) -> None:
+        if resp.file is None:
+            self._write_head(writer, resp, len(resp.body))
+            if not head_only:
+                writer.write(resp.body)
+            return
+        try:
+            f = await asyncio.to_thread(open, resp.file, "rb")
+        except OSError:
+            await self._send(writer, json_resp(404, {"error": "package not found"}),
+                             head_only=head_only)
+            return
+        with f:
+            # 以已打开的句柄为准：发布时替换文件不影响正在进行的下载
+            remaining = os.fstat(f.fileno()).st_size
+            self._write_head(writer, resp, remaining)
+            while remaining and not head_only:
+                chunk = await asyncio.to_thread(f.read, min(self._SEND_CHUNK, remaining))
+                if not chunk:
+                    raise OSError("file truncated while sending")
+                remaining -= len(chunk)
+                writer.write(chunk)
+                await asyncio.wait_for(writer.drain(), self._SEND_TIMEOUT)
+
+    def _write_head(self, writer, resp: Response, length: int) -> None:
         reason = HTTP_REASON.get(resp.status, "OK")
         head = (
             f"HTTP/1.1 {resp.status} {reason}\r\n"
             f"Content-Type: {resp.ctype}\r\n"
-            f"Content-Length: {len(resp.body)}\r\n"
+            f"Content-Length: {length}\r\n"
             "Connection: close\r\n"
             "X-Content-Type-Options: nosniff\r\n"
             "Referrer-Policy: no-referrer\r\n"
         )
         for k, v in resp.headers.items():
             head += f"{k}: {v}\r\n"
-        writer.write(head.encode("utf-8") + b"\r\n" + resp.body)
+        writer.write(head.encode("utf-8") + b"\r\n")
 
     # ---------- 路由 ----------
     async def route(self, method: str, path: str, query: dict, body: dict,
@@ -1085,7 +1130,12 @@ class HttpApi:
         actor = self._actor(user)
         src_ip = session["ip"] if session else ip
         owner_id = user["id"]
-        audit = partial(self.hub.audit.log, actor=actor, actor_id=owner_id, ip=src_ip)
+        temp_token_id = scope.temp_token_id if scope is not None else None
+
+        def audit(action: str, *, detail: str = "", **fields) -> None:
+            # 账号相同，靠 detail 前缀 temp_token#<id> 区分是哪枚临时 token 操作的
+            self.hub.audit.log(action, actor=actor, actor_id=owner_id, ip=src_ip,
+                               detail=US.temp_token_detail(temp_token_id, detail), **fields)
 
         # 总闸（fail-closed）：临时 token 只能访问其已开启权限组覆盖的路径，
         # 必须在 /api/transfers、/api/work、/api/plans、/api/transfer、/api/windesk
@@ -1145,7 +1195,7 @@ class HttpApi:
                 return json_resp(403, {"error": "missing work request header"})
             status, result = self.hub.file_jobs.route(
                 owner_id, method, path, body,
-                allowed_device_ids=self._scope_device_ids(scope))
+                allowed_device_ids=self._scope_device_ids(scope), temp_token_id=temp_token_id)
             # 临时 Token 的 404（越权与"不存在"同形）不落业务审计；session/主 token 行为不变
             if method == "POST" and not (scope is not None and status == 404):
                 audit("transfer_job", target=result.get("id", "-"), target_owner_id=owner_id,
@@ -1156,7 +1206,7 @@ class HttpApi:
                 return json_resp(403, {"error": "missing work request header"})
             status, result = self.hub.workflows.route(
                 owner_id, method, path, query, body,
-                allowed_device_ids=self._scope_device_ids(scope))
+                allowed_device_ids=self._scope_device_ids(scope), temp_token_id=temp_token_id)
             # 临时 Token 的 404（越权与"不存在"同形）不落业务审计；session/主 token 行为不变
             if method == "POST" and not (scope is not None and status == 404):
                 audit("workflow", target=result.get("id", "-"), target_owner_id=owner_id,
@@ -1363,7 +1413,7 @@ class HttpApi:
             plan_id = path[len("/api/plans/"):]
             status, result = self.plans.access(
                 owner_id, plan_id, body if method == "POST" else None,
-                allowed_device_ids=self._scope_device_ids(scope))
+                allowed_device_ids=self._scope_device_ids(scope), temp_token_id=temp_token_id)
             # 临时 Token 的 404（越权与"不存在"同形）不落业务审计；session/主 token 行为不变
             if method == "POST" and not (scope is not None and status == 404):
                 audit("plan_decision", target=plan_id[:64], target_owner_id=owner_id,

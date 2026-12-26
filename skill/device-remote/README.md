@@ -72,6 +72,7 @@ export REMOTE_TOKEN='<运维提供的控制 token>'
 - **去哪里取 token**：登录管理台 `https://hub.example.com/admin.html` → 左侧「用户管理」（仅超管可见）→
   表格「控制 TOKEN」列找到自己账号，复制。普通用户看不到该页时，用下方自助注册或找超管要 token。
   token 在页面上可能截断显示，点「重置 Token」可重新生成并完整显示一次（旧值立即失效）。
+- 临时 Token（`tw_` 开头）同样填在这里，只能控制授权设备。执行命令需要「基础查看」和「执行命令」两项权限。到期或撤销后，正在执行的任务跑完，未下发的停止。
 - token 不写日志；可用 `--token` 临时传入。若 token 被重置，旧 token 立即失效。
 - 免 token 的 exec 环境（如 myclaw）：可把 `{"server":"...","token":"..."}` 写入
   `scripts/config.local.json`，脚本自动读取（该文件已 gitignore，勿提交/勿回显）。
@@ -179,7 +180,7 @@ python3 scripts/remote.py --json list
 
 ### 错误码提示
 
-- `401` → `auth_error`：控制 token 错误 → 检查 `REMOTE_TOKEN` / `--token`。
+- `401` → `auth_error`：控制 token 错误，或临时 Token 已到期、已撤销 → 检查 `REMOTE_TOKEN` / `--token`。
 - `403` 对应 `permission_error`，`404` 对应 `not_found`。
 - `409` 按原因区分设备离线（`offline`）、图形能力不可用（`unavailable`）和名称、请求或计划冲突（`conflict`）。
 - `400` → `rejected`；`429` → `rate_limited`；其它 HTTP 错误 → `http_error`。

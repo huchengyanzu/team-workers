@@ -126,6 +126,11 @@ class Workflows:
             (conn.owner_id, time.time(), conn.device_id, state, ""),
         )
 
+    def authorized(self, run):
+        """Work submitted by a temporary token needs that token for every new dispatch."""
+        tid = run.get("_temp_token_id")
+        return tid is None or users.temp_token_usable(self.hub.db_path, tid, "workflow")
+
     def save(self, run, event, detail=""):
         run["updated"] = time.time()
         with closing(sqlite3.connect(self.hub.db_path)) as c, c:
@@ -197,7 +202,8 @@ class Workflows:
                 break
         return {"events": visible, "cursor": cursor}
 
-    def route(self, owner, method, path, query, body, allowed_device_ids=None):
+    def route(self, owner, method, path, query, body, allowed_device_ids=None,
+              temp_token_id=None):
         try:
             if path == "/api/work/preview" and method == "POST":
                 return self.submit(owner, body, preview=True,
@@ -215,7 +221,8 @@ class Workflows:
                         runs = [run for run in runs if in_scope(run, allowed_device_ids)][:100]
                     return 200, {"runs": [summary(run) for run in runs]}
                 if method == "POST":
-                    return self.submit(owner, body, allowed_device_ids=allowed_device_ids)
+                    return self.submit(owner, body, allowed_device_ids=allowed_device_ids,
+                                       temp_token_id=temp_token_id)
             if path == "/api/work/events" and method == "GET":
                 after = number(int(query.get("after", ["0"])[0]), 0, 2**63 - 1)
                 return 200, self.events(owner, after, allowed_device_ids)
@@ -239,7 +246,8 @@ class Workflows:
             return 400, {"error": str(exc)[:200]}
         return 404, {"error": "workflow not found"}
 
-    def submit(self, owner, body, *, preview=False, allowed_device_ids=None):
+    def submit(self, owner, body, *, preview=False, allowed_device_ids=None,
+               temp_token_id=None):
         if not isinstance(body, dict) or set(body) - {
             "name",
             "key",
@@ -261,7 +269,13 @@ class Workflows:
                 return 409, {"error": "request key reused with different data"}
             if not in_scope(existing, allowed_device_ids):
                 return 404, {"error": "workflow not found"}
-            return 200, report(existing)
+            active = self.active.get(existing["id"])
+            if (temp_token_id is None and not preview and active
+                    and active.get("_temp_token_id") is not None):
+                # The account owner resubmitted the same work and now vouches for it.
+                active["_temp_token_id"] = None
+                self.save(active, "owner_adopted")
+            return 200, report(active or existing)
         if sum(r["owner"] == owner for r in self.active.values()) >= 64:
             return 429, {"error": "too many active workflows"}
         steps = body.get("steps")
@@ -289,6 +303,7 @@ class Workflows:
             count=count,
             interval=interval,
             iteration=1,
+            _temp_token_id=temp_token_id,
         )
         known = set()
         for row in steps:
@@ -398,7 +413,9 @@ class Workflows:
         while True:
             for rid, run in list(self.active.items()):
                 if rid not in self.pending and (
-                    run["state"] == "cancelling" or run["due"] <= time.time()
+                    run["state"] == "cancelling"
+                    or run["due"] <= time.time()
+                    or not self.authorized(run)
                 ):
                     self.pending[rid] = asyncio.create_task(self._tick(run))
             await asyncio.sleep(0.5)
@@ -407,6 +424,7 @@ class Workflows:
         try:
             user = users.get_by_id(self.hub.db_path, run["owner"])
             disabled = not user or not user["enabled"]
+            authorized = self.authorized(run)
             states = {s["id"]: s["state"] for s in run["steps"]}
             ready = []
             for s in run["steps"]:
@@ -422,6 +440,9 @@ class Workflows:
                 elif s.get("job_id"):
                     if s.get("_next", 0) <= time.time() or time.time() > s["_deadline"]:
                         ready.append(s)
+                elif not authorized:
+                    # A job already running on the device (above) is followed to its end.
+                    self.deny(run, s)
                 elif time.time() > run["due"] + run["ttl"]:
                     s.update(state="timeout", error="queue deadline exceeded")
                 elif (
@@ -452,14 +473,21 @@ class Workflows:
         finally:
             self.pending.pop(run["id"], None)
 
+    @staticmethod
+    def deny(run, s):
+        s.update(state="blocked", error=users.temp_token_stopped(run["_temp_token_id"]), _revoked=True)
+
     def _finish(self, run, disabled):
         statuses = {s["state"] for s in run["steps"]}
+        revoked = any(s.get("_revoked") for s in run["steps"])
         cancelling = run["state"] == "cancelling"
         outcome = (
             "unknown"
             if "unknown" in statuses
             else "cancelled"
             if "cancelled" in statuses
+            else "blocked"
+            if revoked
             else "failed"
             if statuses - {"ok", "skipped"}
             else "ok"
@@ -472,7 +500,7 @@ class Workflows:
                 summary=summary(run)["summary"],
             )
         )
-        if not disabled and not cancelling and outcome != "unknown" and run["iteration"] < run["count"]:
+        if not disabled and not cancelling and not revoked and outcome != "unknown" and run["iteration"] < run["count"]:
             run.update(
                 iteration=run["iteration"] + 1, state="waiting", due=time.time() + run["interval"]
             )
@@ -496,6 +524,8 @@ class Workflows:
         run["state"] = outcome
         self.save(run, outcome, run["name"])
         self.active.pop(run["id"], None)
+        if revoked:
+            self.hub.log_temp_token_stop(run["owner"], run["_temp_token_id"], run["id"])
 
     async def _step(self, run, s):
         async with self.slots:
@@ -518,6 +548,9 @@ class Workflows:
             return
         if not job and time.time() > run["due"] + run["ttl"]:
             s.update(state="timeout", error="queue deadline exceeded")
+            return
+        if not job and run["state"] != "cancelling" and not self.authorized(run):
+            self.deny(run, s)
             return
         target = self.target(owner, did, s["recipe"])
         if not target or target[0] != s["_identity"]:

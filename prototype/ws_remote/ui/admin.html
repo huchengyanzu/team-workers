@@ -682,10 +682,11 @@
 
     // 临时 Token 可勾选的权限（固定顺序与后端白名单一致；下发时默认全部关闭，至少勾选 1 项）
     var TEMP_PERMISSIONS = [
-      { key: 'basic',    label: '基础控制',     desc: '查看概览、设备列表与操作日志；向授权设备下发任务并查看任务详情。' },
-      { key: 'transfer', label: '文件传输',     desc: '在授权设备间传输文件或目录：创建、查看、暂停、恢复、取消、重试传输任务，以及读写设备文件。' },
-      { key: 'workflow', label: '工作流',       desc: '预览、提交、查看、取消多步骤工作流并接收事件流；可打开工作台页面（/work.html）。' },
-      { key: 'plans',    label: '计划审批',     desc: '预览多设备命令计划，确认或取消执行。' },
+      { key: 'basic',    label: '基础查看',     desc: '只读：查看概览、设备列表与操作日志，不能下发任务，也看不到命令输出。' },
+      { key: 'exec',     label: '执行命令',     risk: true, desc: '在授权设备上运行白名单命令、读写文件并查看任务结果。白名单含 sh、python 等解释器时，等同于以设备登录账号执行任意命令，可读到该设备上保存的密钥和主 Token。' },
+      { key: 'transfer', label: '文件传输',     risk: true, desc: '可读写授权设备允许范围内的任意文件。在授权设备间传输文件或目录：创建、查看、暂停、恢复、取消、重试传输任务，以及读写设备文件。' },
+      { key: 'workflow', label: '工作流',       desc: '运行设备上已登记的脚本：预览、提交、查看、取消多步骤工作流并接收事件流；可打开工作台页面（/work.html）。' },
+      { key: 'plans',    label: '计划审批',     risk: true, desc: '预览、确认或取消多设备命令计划；确认后会执行计划中的命令，风险与「执行命令」相同。' },
       { key: 'windesk',  label: '桌面 WinDesk', desc: '在 Windows 设备上验证窗口、截图与执行桌面自动化操作。' }
     ];
 
@@ -718,6 +719,7 @@
         cb,
         el('span', { cls: 'grow' }, [
           el('span', { text: p.label }),
+          p.risk ? el('span', { cls: 'badge badge-warning badge-plain', text: '高风险', attrs: { style: 'margin-left:6px' } }) : false,
           el('span', { cls: 'muted', text: p.desc, attrs: { style: 'display:block;font-size:12px' } })
         ])
       ]);
@@ -806,7 +808,7 @@
         : '共 ' + (data.device_count || 0) + ' 台';
       var warn = el('div', { cls: 'notice notice-warning' }, [
         el('span', { cls: 'notice-icon', text: '⚠' }),
-        el('span', { text: '该 Token 仅显示这一次，关闭后无法再次查看；系统不保存明文回执。它只能执行勾选的权限，权限可随时在管理台调整，修改后立即生效；到期或撤销后立即失效，主 Token 不受影响。' })
+        el('span', { text: '该 Token 仅显示这一次，关闭后无法再次查看；系统不保存明文回执。它只能执行勾选的权限，权限可随时在管理台调整，修改后立即生效；到期或撤销后立即失效，由它提交但尚未下发的任务也会停止，主 Token 不受影响。' })
       ]);
       var box = el('div', { cls: 'key-box' }, [
         el('div', {}, [el('span', { cls: 'muted', text: 'token      : ' }), el('span', { text: token || '—' })]),
@@ -843,7 +845,7 @@
         el('div', { cls: 'row-between' }, [el('label', { cls: 'label', text: '允许的操作权限' }), permCount]),
         permBox,
         el('span', { cls: 'hint', text: '仅勾选的权限对该临时 Token 生效，且只作用于上方勾选的设备；默认全部关闭。' }),
-        el('span', { cls: 'hint', text: '各项权限独立生效，勾选哪项只开放哪项能力；若要查看设备列表、操作日志或任务详情，需同时开启「基础控制」。' })
+        el('span', { cls: 'hint', text: '各项权限独立生效，勾选哪项只开放哪项能力；多数控制端要先读取设备列表才能执行命令或传输文件，请同时开启「基础查看」。' })
       ]);
       function selectedPerms() {
         var picked = Array.prototype.slice.call(permBox.querySelectorAll('input[type="checkbox"]:checked'))
@@ -869,7 +871,7 @@
       ]);
       var risk = el('div', { cls: 'notice notice-warning' }, [
         el('span', { cls: 'notice-icon', text: '⚠' }),
-        el('span', { text: '勾选权限越多，该临时 Token 可执行的操作范围越大；文件传输、工作流与计划审批会直接在授权设备上执行操作，请按需开启。它只能控制所选设备，到期或撤销后立即失效，不影响主 Token；请仅交给可信的临时控制端，避免留存在公共设备或聊天记录中。' })
+        el('span', { text: '勾选权限越多，该临时 Token 可执行的操作范围越大；执行命令、文件传输与计划审批可接触设备上的敏感文件，请按需开启。它只能控制所选设备；到期或撤销后，正在执行的任务会跑完，尚未下发的任务不再执行。不影响主 Token；请仅交给可信的临时控制端，避免留存在公共设备或聊天记录中。' })
       ]);
       var deviceById = {};
       function showErr(msg) {
@@ -1099,11 +1101,11 @@
           el('div', { cls: 'row-between' }, [el('label', { cls: 'label', text: '允许的权限（至少 1 项）' }), permCount]),
           permBox,
           el('span', { cls: 'hint', text: '仅勾选的权限对该临时 Token 生效，且只作用于已授权的设备；取消勾选即收回对应能力。' }),
-          el('span', { cls: 'hint', text: '各项权限独立生效，勾选哪项只开放哪项能力；若要查看设备列表、操作日志或任务详情，需同时开启「基础控制」。' })
+          el('span', { cls: 'hint', text: '各项权限独立生效，勾选哪项只开放哪项能力；多数控制端要先读取设备列表才能执行命令或传输文件，请同时开启「基础查看」。' })
         ]);
         var warn = el('div', { cls: 'notice notice-warning' }, [
           el('span', { cls: 'notice-icon', text: '⚠' }),
-          el('span', { text: '保存后立即生效，已持有该 Token 的控制端下一次请求即按新权限执行；新增权限立即放行，被移除权限下一次请求即被拒绝。' })
+          el('span', { text: '保存后立即生效，已持有该 Token 的控制端下一次请求即按新权限执行；新增权限立即放行，被移除权限下一次请求即被拒绝，用该权限提交但尚未下发的任务也会停止，重新开启权限不会恢复。' })
         ]);
         var modal = modalShell('编辑权限 · 临时 Token', [
           el('div', { cls: 'card-sub', text: '仅显示本枚 Token 的权限摘要，不展示明文；设备与到期时间不受影响。' }),

@@ -13,6 +13,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass, field
 
+import user_store as users
 from transfer_paths import ROUTES, Pair, Routes
 
 
@@ -230,7 +231,7 @@ class TransferJobs:
             j = json.loads(payload)
             self.live[j["id"]] = j
             if j["state"] == "running":
-                self.save(j, state="queued", speed_bps=0, error="Hub restarted")
+                self.save(j, state="queued", speed_bps=0, error="Hub restarted", _started=False)
 
     def start(self):
         if not self.loop or self.loop.done():
@@ -259,13 +260,25 @@ class TransferJobs:
         if not pending:
             self.live.pop(j["id"], None)
 
+    def authorized(self, j):
+        """A queued job submitted by a temporary token needs that token to start."""
+        tid = j.get("_temp_token_id")
+        return tid is None or users.temp_token_usable(self.hub.db_path, tid, "transfer")
+
+    def adopt(self, jobs, temp_token_id):
+        """The account owner resubmitted these jobs and now vouches for them."""
+        for j in jobs if temp_token_id is None else ():
+            live = self.live.get(j["id"])
+            if live and live.get("_temp_token_id") is not None:
+                self.save(live, _temp_token_id=None)
+
     def identity(self, owner, did):
         rows = self.hub._q(
             "SELECT key_hash FROM devices WHERE device_id=? AND owner_id=? AND enabled=1", (did, owner)
         )
         return rows[0][0] if rows else None
 
-    def submit(self, owner, body, allowed_device_ids=None):
+    def submit(self, owner, body, allowed_device_ids=None, temp_token_id=None):
         devices = self.hub.list_devices(owner)
         if allowed_device_ids is not None:
             # 越权设备等同于不存在：endpoint() 抛「设备不存在…」，与设备不存在同形
@@ -307,6 +320,7 @@ class TransferJobs:
                 jobs = [json.loads(row[0]) for row in old]
                 if jobs[0]["_digest"] != digest:
                     raise ValueError("request key reused with different data")
+                self.adopt(jobs, temp_token_id)
                 return jobs
         jobs = []
         now = time.time()
@@ -349,6 +363,7 @@ class TransferJobs:
                     _identities=ids,
                     _digest=digest,
                     _expires=now + 86400,
+                    _temp_token_id=temp_token_id,
                 )
             )
         with closing(sqlite3.connect(self.hub.db_path)) as db, db:
@@ -359,10 +374,11 @@ class TransferJobs:
                         (j["id"], owner, "queued", now, key, json.dumps(j)),
                     )
         self.live.update((j["id"], j) for j in jobs)
+        self.adopt(jobs, temp_token_id)
         self.start()
         return jobs
 
-    def route(self, owner, method, path, body, allowed_device_ids=None):
+    def route(self, owner, method, path, body, allowed_device_ids=None, temp_token_id=None):
         parts = path.strip("/").split("/")[2:]
         if method == "POST" and not isinstance(body, dict):
             return 400, {"error": "invalid request"}
@@ -371,7 +387,8 @@ class TransferJobs:
                 if method == "POST":
                     return 200, {"transfers": [
                         public(j) for j in self.submit(
-                            owner, body, allowed_device_ids=allowed_device_ids)]}
+                            owner, body, allowed_device_ids=allowed_device_ids,
+                            temp_token_id=temp_token_id)]}
                 if method == "GET":
                     limit = 100 if allowed_device_ids is None else 500
                     rows = self.hub._q(
@@ -436,6 +453,9 @@ class TransferJobs:
                                 _due=0,
                                 _retain=0,
                                 _expires=time.time() + 86400,
+                                # Whoever restarts the job vouches for it from here on.
+                                _temp_token_id=temp_token_id,
+                                _started=False,
                             )
                         self.start()
                         return 200, public(j)
@@ -523,6 +543,14 @@ class TransferJobs:
             roles = ["target"] if cleaning else ["target", "source"]
             ids = {r: j[r]["device_id"] for r in roles}
             peers = {r: self.hub.conns.get(d) for r, d in ids.items()}
+            # A transfer already under way may switch route or reconnect to finish.
+            # It must not wait for an offline device after its token is gone.
+            if (not cleaning and not (j.get("_started") and all(peers.values()))
+                    and not self.authorized(j)):
+                tid = j["_temp_token_id"]
+                self.failed(j, users.temp_token_stopped(tid))
+                self.hub.log_temp_token_stop(j["_owner"], tid, j["id"])
+                continue
             if not all(peers.values()):
                 continue
             if any(
@@ -566,7 +594,8 @@ class TransferJobs:
             self.attempts[a.nonce] = a
             if not cleaning:
                 self.save(
-                    j, state="running", attempts=j["attempts"] + 1, error="", route=mode, speed_bps=0
+                    j, state="running", attempts=j["attempts"] + 1, error="", route=mode, speed_bps=0,
+                    _started=True,
                 )
             try:
                 stun = stun_url() if mode == "direct" else None

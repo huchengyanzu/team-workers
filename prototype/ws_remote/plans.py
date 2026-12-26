@@ -78,7 +78,7 @@ class Plans:
             public["expires_in"] = max(0, round(record["deadline"] - time.monotonic()))
         return dict(public, results=results, summary=dict(Counter(item["state"] for item in results)))
 
-    def access(self, owner, plan_id, decision=None, allowed_device_ids=None):
+    def access(self, owner, plan_id, decision=None, allowed_device_ids=None, temp_token_id=None):
         self.prune()
         record = self.records.get(plan_id)
         if not record or record["owner"] != owner:
@@ -105,6 +105,8 @@ class Plans:
             record["state"] = "cancelled"
         elif decision.get("decision") == "确认":
             record["state"] = "running"
+            # Whoever approves the plan vouches for every step, not whoever previewed it.
+            record["temp_token_id"] = temp_token_id
             # The consent deadline limits decisions, not time already-approved work spends in the queue.
             record["results"] = [
                 dict(device_id=item["device_id"], index=i, attempts=0,
@@ -138,6 +140,7 @@ class Plans:
     async def _dispatch(self, record, item, result):
         owner = record["owner"]
         did = item["device_id"]
+        tid = record.get("temp_token_id")
         args = {k: item[k] for k in ("command", "timeout", "mode")}
         # Only a submitted, digest-bound decision for this exact step acknowledges yellow risk.
         # Device-local red confirmation is independent and cannot be satisfied by this flag.
@@ -149,6 +152,12 @@ class Plans:
                     if not user or not user["enabled"]:
                         result.update(state="denied")
                         return
+                    if tid is not None and not users.temp_token_usable(self.hub.db_path, tid, "plans"):
+                        result.update(state="denied", error=users.temp_token_stopped(tid))
+                        if not record.get("stop_logged"):
+                            record["stop_logged"] = True
+                            self.hub.log_temp_token_stop(owner, tid, record["plan_id"])
+                        return
                     conn = self.hub.conns.get(did)
                     if conn and (conn.info or {}).get("hostname") != item["hostname"]:
                         result.update(state="denied", error="hostname changed")
@@ -157,7 +166,8 @@ class Plans:
                     code, answer = await self.hub.dispatch_task(did, "exec", args, owner)
                     self.hub.audit.log("plan_dispatch", actor=user["username"], actor_id=owner,
                                        target=did, target_owner_id=owner, ip="-",
-                                       detail=record["plan_id"] + " " + str(answer.get("task_id", "")),
+                                       detail=users.temp_token_detail(
+                                           tid, record["plan_id"] + " " + str(answer.get("task_id", ""))),
                                        result="ok" if code == 200 else "fail")
                 # 409 without a task id is the only unambiguous pre-dispatch failure.
                 if code != 409 or answer.get("task_id") or attempt == item["retries"]:

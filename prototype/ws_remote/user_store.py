@@ -302,9 +302,10 @@ _TEMP_TOKEN_TOUCH_MAX = 4096
 
 # 临时 token 权限开关：固定元组顺序 = 规范化顺序 = UI 展示顺序。
 # 库内以 JSON 字符串数组存储（如 '["basic","transfer"]'），旧行默认 '[]' = 无任何权限。
-TEMP_PERMISSIONS = ("basic", "transfer", "workflow", "plans", "windesk")
+TEMP_PERMISSIONS = ("basic", "exec", "transfer", "workflow", "plans", "windesk")
 TEMP_PERMISSION_LABELS = {
-    "basic": "基础控制",
+    "basic": "基础查看",
+    "exec": "执行命令",
     "transfer": "文件传输",
     "workflow": "工作流",
     "plans": "计划审批",
@@ -438,6 +439,32 @@ def temp_token_status(row, now: str | None = None) -> str:
     if not expires_at or expires_at <= now:
         return "expired"
     return "active"
+
+
+def temp_token_usable(db_path: str, token_id: int, permission: str) -> bool:
+    """后台任务下发前的复核：来源 token 仍有效，且仍开启对应权限组。
+
+    记录不存在（账号删除时一并清理）按失效处理（fail-closed）。
+    """
+    with _connect(db_path) as c:
+        row = c.execute(
+            "SELECT revoked_at,expires_at,permissions FROM temp_tokens WHERE id=?",
+            (int(token_id),),
+        ).fetchone()
+    if not row:
+        return False
+    return (temp_token_status({"revoked_at": row[0], "expires_at": row[1]}) == "active"
+            and permission in parse_permissions(row[2]))
+
+
+def temp_token_detail(token_id: int | None, detail: str = "") -> str:
+    """审计 detail 前缀：区分同一账号下由哪枚临时 token 发起；主 token/会话原样返回。"""
+    return detail if token_id is None else ("temp_token#%d %s" % (token_id, detail)).rstrip()
+
+
+def temp_token_stopped(token_id: int) -> str:
+    """来源 token 失效后写入任务的统一原因。"""
+    return "临时 Token #%d 已失效或权限已收回，未继续下发" % token_id
 
 
 def list_temp_tokens(db_path: str, user_id: int) -> list[dict]:

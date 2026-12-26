@@ -68,6 +68,12 @@ sudo systemctl enable --now team-workers.service
 - 恢复反向代理配置并 reload
 - 数据在 `/opt/team-workers/data/hub.db`，如需回滚版本，直接替换代码目录后重启
 
+## 临时 Token 与下载更新
+
+仅需更新 Hub（整个 `prototype/ws_remote/`）。数据库结构、设备端和 Skill 不变。升级后，只勾选了「基础控制」的旧临时 Token 变为只读，升级前提交的定时任务需人工检查，见[升级说明](../docs/temp-tokens.md#从早期版本升级)。
+
+`/downloads/` 改为分块发送，不再把安装包整个读进内存。客户端连续 60 秒不接收数据时断开。
+
 ## 安全要点
 
 - 服务端只绑定回环，公网入口统一走反代。

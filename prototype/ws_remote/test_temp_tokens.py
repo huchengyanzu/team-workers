@@ -95,8 +95,8 @@ class TempTokenFixture(unittest.IsolatedAsyncioTestCase):
         if device_ids is None:
             device_ids = [self.dev_a]
         if permissions is None:
-            # 权限开关（5 组、默认全关）落地后，签发必须显式勾选；
-            # 本文件旧用例默认勾「基础控制」，使 overview/devices/tasks/logs 断言口径不变。
+            # 权限开关（6 组、默认全关）落地后，签发必须显式勾选；
+            # 本文件旧用例默认勾「基础查看」，使 overview/devices/logs 断言口径不变；下发或查询任务的用例另外勾选「执行命令」。
             permissions = ["basic"]
         return await self.req("POST", "/api/temp-tokens", sid=sid,
                               body={"hours": hours, "device_ids": device_ids,
@@ -354,7 +354,7 @@ class TestLifecycle(TempTokenFixture):
         self.assertEqual([x for x in self.temp_token_rows() if x["user_id"] == self.alice["id"]], [])
 
     async def test_device_delete_disable_rename_bind_by_id(self):
-        d = await self.issue_ok("2", [self.dev_a])
+        d = await self.issue_ok("2", [self.dev_a], permissions=["basic", "exec"])
         token = d["control_token"]
         alice_sid = self.sids[self.alice["id"]]
 
@@ -413,7 +413,7 @@ class TestPermissionBoundary(TempTokenFixture):
         a.log("user_create", actor=self.admin["username"], actor_id=self.admin["id"],
               target="carol@x.com")
 
-        d = await self.issue_ok("1", [self.dev_a])
+        d = await self.issue_ok("1", [self.dev_a], permissions=["basic", "exec"])
         token = d["control_token"]
         devs = self.data(await self.req("GET", "/api/devices", token=token))["devices"]
         self.assertEqual([x["device_id"] for x in devs], [self.dev_a])
@@ -467,7 +467,7 @@ class TestPermissionBoundary(TempTokenFixture):
         ta = self.hub.create_task(self.dev_a, "exec", {}, self.alice["id"])
         tb = self.hub.create_task(self.dev_b, "exec", {}, self.alice["id"])
         tc = self.hub.create_task(self.dev_bob, "exec", {}, self.bob["id"])
-        d = await self.issue_ok("1", [self.dev_a])
+        d = await self.issue_ok("1", [self.dev_a], permissions=["basic", "exec"])
         token = d["control_token"]
 
         rejected_before = self.audit_count("task_rejected")
@@ -778,7 +778,7 @@ class TestZeroNineZeroBoundary(TempTokenFixture):
 
     白名单总闸在 /api/transfers、/api/work、/api/plans、/api/transfer、/api/windesk
     与静态页面等全部分支之前拦截，所以 403 后相关表行数与 plans 内存记录必须不变。
-    （权限开关落地后：缺省签发的 Token 只有「基础控制」，其余 4 组按组给中文文案。）
+    （权限开关落地后：缺省签发的 Token 只有「基础查看」，其余 5 组按组给中文文案。）
     """
 
     # 总闸默认文案（路径未归入任何权限组：既非管理台、也非 temp-tokens 管理路径）
@@ -798,7 +798,7 @@ class TestZeroNineZeroBoundary(TempTokenFixture):
         return counts
 
     async def test_temp_token_blocked_on_all_new_zero_nine_endpoints(self):
-        d = await self.issue_ok("1", [self.dev_a, self.dev_b])  # 只开「基础控制」
+        d = await self.issue_ok("1", [self.dev_a, self.dev_b])  # 只开「基础查看」
         token = d["control_token"]
         health_step = {"steps": [{"id": "s1", "device_id": self.dev_a, "recipe": "health"}]}
         blocked = [
@@ -954,7 +954,7 @@ class TestZeroNineZeroBoundary(TempTokenFixture):
         self.assertEqual(s["hub_version"], VERSION)
         self.assertEqual((s["id"], s["email"], s["role"]),
                          (self.alice["id"], "alice@x.com", "user"))
-        # 权限开关：默认签发的临时 Token 只开「基础控制」，会话载荷回显规范化顺序
+        # 权限开关：默认签发的临时 Token 只开「基础查看」，会话载荷回显规范化顺序
         self.assertEqual(s["permissions"], ["basic"])
         # 多组权限按固定顺序回显（与服务端 TEMP_PERMISSIONS 一致）
         d2 = await self.issue_ok("1", [self.dev_a],

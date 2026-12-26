@@ -1,8 +1,8 @@
 """临时控制 Token 权限开关 / PATCH 动态改权 / 0.9.0 设备级收敛 —— 独立验收用例。
 
 验收口径（与实现同源，逐条断言）：
-A 签发校验：5 组枚举、规范化顺序、缺失/空/畸形文案、校验顺序（device_ids→permissions→hours→归属）
-B 权限门禁矩阵：5 组 × 各组端点（开组进业务、未开组 403 中文组名）、未映射路径、管理台/管理路径、
+A 签发校验：6 组枚举、规范化顺序、缺失/空/畸形文案、校验顺序（device_ids→permissions→hours→归属）
+B 权限门禁矩阵：6 组 × 各组端点（开组进业务、未开组 403 中文组名）、未映射路径、管理台/管理路径、
   403 无副作用、GET /api/session 恒放行
 C 设备级收敛：/api/transfer、/api/transfers*、/api/work*（含 events 游标分页）、/api/plans*、/api/windesk
 D 权限动态可变 PATCH：即时生效（同一个 token 值下一请求即按新权限判定）、校验/错误、
@@ -300,11 +300,11 @@ class PermissionFixture(unittest.IsolatedAsyncioTestCase):
 # ==========================================================================
 class TestIssuance(PermissionFixture):
     async def test_each_group_can_be_issued_alone_and_is_echoed(self):
-        # 契约固定：枚举顺序 = 规范化顺序 = UI 展示顺序；5 组中文名逐条钉死
+        # 契约固定：枚举顺序 = 规范化顺序 = UI 展示顺序；6 组中文名逐条钉死
         self.assertEqual(list(US.TEMP_PERMISSIONS),
-                         ["basic", "transfer", "workflow", "plans", "windesk"])
+                         ["basic", "exec", "transfer", "workflow", "plans", "windesk"])
         self.assertEqual(US.TEMP_PERMISSION_LABELS,
-                         {"basic": "基础控制", "transfer": "文件传输", "workflow": "工作流",
+                         {"basic": "基础查看", "exec": "执行命令", "transfer": "文件传输", "workflow": "工作流",
                           "plans": "计划审批", "windesk": "桌面 WinDesk"})
         for group in US.TEMP_PERMISSIONS:
             with self.subTest(group=group):
@@ -325,9 +325,9 @@ class TestIssuance(PermissionFixture):
     async def test_combination_order_and_duplicates_are_normalized(self):
         cases = [
             (["windesk", "basic", "basic"], ["basic", "windesk"]),
-            (["plans", "transfer", "basic", "workflow", "windesk"],
+            (["plans", "transfer", "basic", "workflow", "windesk", "exec"],
              list(US.TEMP_PERMISSIONS)),
-            (["windesk", "plans", "workflow", "transfer", "basic", "transfer"],
+            (["windesk", "exec", "plans", "workflow", "transfer", "basic", "transfer"],
              list(US.TEMP_PERMISSIONS)),
             (["plans", "windesk"], ["plans", "windesk"]),
         ]
@@ -424,9 +424,9 @@ class TestPermissionGate(PermissionFixture):
             ("basic", "GET", "/api/devices", None),
             ("basic", "GET", "/api/logs", None),
             ("basic", "GET", "/api/log-actions", None),
-            ("basic", "POST", "/api/tasks",
+            ("exec", "POST", "/api/tasks",
              {"device_id": self.dev_a, "tool": "exec", "arguments": {}}),
-            ("basic", "GET", "/api/tasks/task-missing", None),
+            ("exec", "GET", "/api/tasks/task-missing", None),
             ("transfer", "POST", "/api/transfer",
              {"device_id": self.dev_a, "arguments": {"op": "stat", "path": "/tmp/a"}}),
             ("transfer", "GET", "/api/transfers", None),
@@ -451,7 +451,7 @@ class TestPermissionGate(PermissionFixture):
 
     async def test_group_gate_matrix(self):
         probes = self._probes()
-        # 每一组端点都被矩阵覆盖（5 个组、22 条路径）
+        # 每一组端点都被矩阵覆盖（6 个组、22 条路径）
         self.assertEqual({p[0] for p in probes}, set(US.TEMP_PERMISSIONS))
         for token_group in US.TEMP_PERMISSIONS:
             d = await self.issue_ok("1", [self.dev_a, self.dev_b], permissions=[token_group])
@@ -472,17 +472,17 @@ class TestPermissionGate(PermissionFixture):
         self.assertEqual(r.status, 200, r.body)
         self.assertIn("text/html", r.ctype)
         self.assertIn(b"<", r.body)
-        # 基础控制令牌（默认签发）不放行静态页面，且给的是组名文案
+        # 基础查看令牌（默认签发）不放行静态页面，且给的是组名文案
         d_basic = await self.issue_ok("1", [self.dev_a])
         r = await self.req("GET", "/work.html", token=d_basic["control_token"])
         self.assertEqual(r.status, 403, r.body)
         self.assertEqual(self.data(r)["error"], self._perm_err("workflow"))
 
     async def test_unmapped_admin_and_management_paths_keep_their_messages(self):
-        # 即便 5 组权限全开，未映射路径 / 管理台 / 临时 Token 管理路径仍然一律 403
+        # 即便 6 组权限全开，未映射路径 / 管理台 / 临时 Token 管理路径仍然一律 403
         d = await self.issue_ok("1", [self.dev_a, self.dev_b],
                                 permissions=["windesk", "plans", "workflow",
-                                             "transfer", "basic"])
+                                             "transfer", "basic", "exec"])
         token, tid = d["control_token"], d["id"]
         unmapped = [
             ("POST", "/api/logout", None),          # 无会话也换不到登出分支
@@ -533,7 +533,7 @@ class TestPermissionGate(PermissionFixture):
         self.assertEqual(len(self.hub.list_devices(self.alice["id"])), 3)  # dev_c 未被删除
 
     async def test_403_responses_leave_no_side_effects(self):
-        d = await self.issue_ok("1", [self.dev_a])  # 只开「基础控制」
+        d = await self.issue_ok("1", [self.dev_a])  # 只开「基础查看」
         token = d["control_token"]
         probes = [
             ("GET", "/work.html", None),
@@ -569,7 +569,7 @@ class TestPermissionGate(PermissionFixture):
         cases = []
         d_full = await self.issue_ok("1", [self.dev_a],
                                      permissions=["windesk", "plans", "transfer",
-                                                  "workflow", "basic"])
+                                                  "workflow", "basic", "exec"])
         cases.append((d_full, list(US.TEMP_PERMISSIONS)))
         d_one = await self.issue_ok("1", [self.dev_a], permissions=["plans"])
         cases.append((d_one, ["plans"]))
@@ -586,7 +586,7 @@ class TestPermissionGate(PermissionFixture):
                 self.assertIs(payload["scoped"], True)
                 self.assertEqual(payload["permissions"], expected)
                 self.assertEqual(payload["device_count"], 1)
-        # 空权限令牌：连最基本的 overview/devices 也 403「基础控制」
+        # 空权限令牌：连最基本的 overview/devices 也 403「基础查看」
         for path in ("/api/overview", "/api/devices", "/api/logs", "/api/log-actions"):
             r = await self.req("GET", path, token=d_legacy["control_token"])
             self.assertEqual(r.status, 403, (path, r.body))
@@ -1225,7 +1225,7 @@ class TestDynamicPermissions(PermissionFixture):
                 self.assertEqual(r.status, 403, (path, r.body))
                 group = "windesk" if path == "/api/windesk" else "transfer"
                 self.assertEqual(self.data(r)["error"], self._perm_err(group))
-        # 仍保留的基础控制权限不受影响
+        # 仍保留的基础查看权限不受影响
         self.assertEqual((await self.req("GET", "/api/overview", token=token)).status, 200)
         s = self.data(await self.req("GET", "/api/session", token=token))
         self.assertEqual(s["permissions"], ["basic"])
@@ -1546,7 +1546,7 @@ class TestLegacyMigration(PermissionFixture):
             ck = {"session": use_sid} if use_sid else {}
             return await api.route(method, path, {}, body or {}, h, ck, peer_ip="192.0.2.9")
 
-        # 旧 token：会话端点 200 + permissions []；基础端点 403「基础控制」，不是 500
+        # 旧 token：会话端点 200 + permissions []；基础端点 403「基础查看」，不是 500
         r = await call("GET", "/api/session", token=plaintext)
         self.assertEqual(r.status, 200, r.body)
         payload = json.loads(r.body.decode("utf-8"))

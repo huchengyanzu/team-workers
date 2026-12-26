@@ -15,8 +15,12 @@
 | `device.py` | 设备端：WS 客户端 + 本地 Web 配置页 + 复用现有 4 工具执行内核 |
 | `device_web.py` | 设备端本地配置服务（仅回环、免登录、防 CSRF） |
 | `client.py` | 控制端 CLI（skill 脚本雏形） |
-| `test_proto.py` | 协议层单测 9 条 |
-| `test_security.py` | 安全单测 10 条 |
+| `user_store.py` | 用户、控制 Token、[临时 Token](../../docs/temp-tokens.md) |
+| `workflows.py` / `recipes.py` | 持久工作流、定时与设备端登记脚本 |
+| `plans.py` | 多设备命令计划的预览与确认 |
+| `transfer_jobs.py` / `transfer_device.py` | 设备间传输的调度与设备端执行，见[文件传输](../../docs/transfers.md) |
+| `transfer.py` / `file_tools.py` | 单文件断点续传与文件工具 |
+| `test_*.py` / `test_*.cjs` | Python 测试与界面脚本测试 |
 | `ui/` | 三套页面：登录页 / 管理台 / 设备配置页 + 共用主题 |
 
 ## 快速启动（本机）
@@ -28,7 +32,7 @@ python3 server.py --host 127.0.0.1 --ws-port 18765 --http-port 18766 \
 ```
 
 - 管理台：http://127.0.0.1:18766/login.html （账号密码 + 图形验证码）
-- 控制端 API 凭证：`X-Control-Token: <token>`（给 agent skill 用，无需交互登录）
+- 控制端 API 凭证：`X-Control-Token: <token>`（给 agent skill 用，无需交互登录），也可用临时 Token
 - 首次初始化若未传 `--admin-pass`，会生成随机口令并**只打印一次**；之后保持不变。
 - 重置口令：`python3 server.py --db ./hub.db --reset-admin-pass '<新口令>'`
 
@@ -56,6 +60,8 @@ REST API（控制端 ↔ 服务端，头 `X-Control-Token`；或浏览器会话 
 - `POST /api/admin/devices/{id}/key`　重置私钥
 - `POST /api/tasks {device_id,tool,arguments}`　下发任务（15s 同步等待，超时返回 task_id）
 - `GET /api/tasks/{id}`　查任务结果
+- `POST|GET /api/temp-tokens`、`PATCH|DELETE /api/temp-tokens/{id}`　管理临时 Token（仅网页会话）
+- `/api/transfers`、`/api/work`、`/api/plans`　设备间传输、工作流、命令计划
 - `GET /api/overview`　概览；`GET /api/logs?month=YYYYMM&actor=&action=&result=&page=`　按月审计
 
 ## 安全设计（公网前提）
@@ -72,7 +78,7 @@ REST API（控制端 ↔ 服务端，头 `X-Control-Token`；或浏览器会话 
 
 **部署注意**：公网必须走 HTTPS 反代（Caddy 已有域名可复用），服务端只监听内网端口，反代层传 `X-Real-IP` 供来源锁定；不要把 WS/HTTP 裸端口直接映射到公网。TLS 在反代终止，服务端与设备端之间建议也用 `wss://`。
 
-## 验证结果（本机，2026-11-20）
+## 早期原型验证结果（本机，2026-11-20）
 
 | # | 场景 | 结果 |
 |---|---|---|
@@ -95,13 +101,18 @@ REST API（控制端 ↔ 服务端，头 `X-Control-Token`；或浏览器会话 
 | 17 | 设备端 Web 配置页：无 CSRF 头 POST → 403；写配置后自动上线 | ✅ |
 | 18 | 私钥回显掩码，不通过 GET 下发完整值 | ✅ |
 
-单测：`python3 -m unittest test_proto` → 9 条全绿；`python3 -m unittest test_security` → 10 条全绿。
+以上是最初原型的记录。后续版本的验收见[开发与验收计划](../../docs/development-plan.md)，当前测试运行方式：
+
+```bash
+python3 -m unittest discover -q
+node test_work_ui.cjs && node test_device_ui.cjs
+```
 
 ## 边界
 
-- 明文链路：本机原型用 `ws://` + `http://`，上云由 Caddy 加 `wss`/`https`。TLS 在反代终止，服务端视角可见明文（B1 中心 hub 的已知权衡）。
-- 控制端通用 agent skill 尚未写（本目录 `client.py` 是雏形）。
-- 文件工具、红级二次确认、任务持久化、断线期间指令排队均未接（按设计列二期）。
-- 未上真 Windows、未上云部署；W1–W10 真机验收待做。
-- `client.py` 的 `exec` 若命令参数以 `-` 开头，argparse 会误判为选项；用 `--` 分隔或不带 `-` 的命令。
-- 端口 18765/18766/18770 是本机测试端口；上云按设计用 Caddy 反代 + 独立端口（避开云端已占用的 22/80/3306/8443）。
+- Hub 只提供 `ws://` 与 `http://`，公网由 Caddy 或 Nginx 终止 TLS。Hub 能看到命令和经 HTTP 接口传输的内容，设备间传输的中转帧除外。
+- 命令和文件范围由设备端白名单与允许目录决定。白名单含 `sh`、`python` 等解释器时，等同于开放设备登录账号的全部能力。
+- 待确认的计划只保存在 Hub 内存，重启后失效。工作流和传输任务保存在数据库，重启后恢复。
+- 每个数据库只运行一个 Hub 实例。
+- `client.py` 是早期雏形，日常使用 [device-remote](../../skill/device-remote/) 的 `remote.py`。`client.py` 的 `exec` 参数以 `-` 开头时需用 `--` 分隔。
+- 18765、18766、18770 是默认端口，可用启动参数修改。
