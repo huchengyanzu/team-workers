@@ -636,6 +636,7 @@ async function refresh() {
     const [inventory, recent, page, files] = await Promise.all([
       api('devices'),api('work'),api('work/events?after=' + cursor),api('transfers')
     ]);
+    inventory.devices = inventory.devices.filter(d => !d.shared);  // 借用的设备不支持工作流和设备间传输
     const signature = JSON.stringify(inventory.devices.map(d => [d.device_id,d.display_name,d.enabled,d.status,d.info?.recipes]));
     if (signature !== lastDevices && !pending) {
       devices = inventory.devices;

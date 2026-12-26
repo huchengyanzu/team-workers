@@ -346,6 +346,11 @@
       return (m && m[1]) ? m[1].replace(/\/$/, '') : '';
     })();
     function url(path) { return PREFIX + path; }
+    // 从协助链接跳来时，登录后回到同意页；只认固定格式，不接受任意跳转地址
+    function landing() {
+      var m = location.hash.match(/^#assist=([A-Za-z0-9_-]{43})$/);
+      return m ? url('/assist.html') + '#' + m[1] : url('/admin.html');
+    }
 
     // 统一请求封装：携带同源 cookie，解析 JSON（失败时返回空对象）
     async function api(path, opts) {
@@ -655,7 +660,7 @@
     (async function checkSession() {
       try {
         var r = await fetch(url('/api/session'), { credentials: 'same-origin' });
-        if (r.ok) { location.replace(url('/admin.html')); }
+        if (r.ok) { location.replace(landing()); }
       } catch (e) { /* 后端未就绪时停留在登录页 */ }
     })();
 
@@ -673,7 +678,7 @@
     $('tab-register').addEventListener('click', function () { showView('register'); });
     $('goto-register').addEventListener('click', function () { showView('register'); });
     $('goto-login').addEventListener('click', function () { showView('login'); });
-    $('to-login').addEventListener('click', function () { location.replace(url('/login.html')); });
+    $('to-login').addEventListener('click', function () { location.replace(url('/login.html') + location.hash); if (location.hash) location.reload(); });
 
     $('reg-toggle-pw').addEventListener('click', function () {
       var p = $('reg-password');
@@ -906,7 +911,7 @@
         var d = res.data || {};
         // 仅 ok===true 视为成功；兼容「2xx 且响应无 ok 字段」，避免 200+ok:false 误跳转
         if (d.ok === true || (res.ok && !Object.prototype.hasOwnProperty.call(d, 'ok'))) {
-          location.replace(url('/admin.html')); return;
+          location.replace(landing()); return;
         }
 
         if (typeof d.attempts_left === 'number') showAttempts(d.attempts_left);

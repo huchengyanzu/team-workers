@@ -1,0 +1,164 @@
+<!doctype html>
+<!--
+ * assist.html — 同意或拒绝一次跨账号协助请求（设备主人打开）
+ * 链接密钥放在 # 之后，不会发给服务器，也不进入访问日志；读取后立即从地址栏移除。
+ * 页面本身不含任何账号数据；未登录时跳到登录页，登录后带着密钥回来。
+ * 接口：GET /api/session、GET /api/devices、POST /api/assist/lookup|accept|decline
+ * 安全：所有服务端数据经 textContent 写入。
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>协助请求 · team-workers</title>
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="stylesheet" href="theme.css">
+  <style>
+    .assist-wrap { max-width: 560px; margin: 0 auto; padding: var(--sp-6) var(--sp-4); }
+    .assist-body { display: flex; flex-direction: column; gap: var(--sp-5); }
+    .assist-who { font-size: 18px; font-weight: 650; overflow-wrap: anywhere; }
+    .assist-note { overflow-wrap: anywhere; white-space: pre-wrap; }
+    .assist-options { display: flex; flex-direction: column; gap: var(--sp-3); }
+    .assist-options .checkbox-row { align-items: flex-start; min-height: 32px; }
+    .assist-options input { flex: none; margin-top: 2px; }
+    .assist-options small { display: block; font-size: 12px; color: var(--c-muted); line-height: 1.6; }
+    .assist-actions { display: flex; gap: var(--sp-3); }
+    .assist-actions .btn { flex: 1; min-height: 44px; }
+  </style>
+</head>
+<body>
+  <main class="assist-wrap">
+    <div class="card">
+      <div class="card-head"><h1 class="card-title" id="title">协助请求</h1><span class="card-sub" id="me"></span></div>
+      <div class="card-body assist-body" id="body" aria-live="polite"><span class="muted">正在读取请求…</span></div>
+    </div>
+  </main>
+  <script>
+  (function () {
+    'use strict';
+    var PREFIX = location.pathname.replace(/\/[^\/]*$/, '');
+    var body = document.getElementById('body');
+    // 密钥只留在内存；刷新页面需重新打开链接
+    var code = (location.hash.match(/^#([A-Za-z0-9_-]{43})$/) || [])[1] || '';
+    history.replaceState(null, '', location.pathname);
+
+    var PERMISSIONS = [
+      { key: 'basic', label: '查看设备状态', desc: '在线状态、系统信息和健康数据。同意协助即包含此项。' },
+      { key: 'exec', label: '执行命令', risk: true, desc: '在你的电脑上运行命令、读写文件。如果设备白名单里有 sh、cmd、powershell、python 等，对方可以做你的账号能做的任何事。' },
+      { key: 'transfer', label: '传输文件', risk: true, desc: '读取或写入设备允许范围内的任意文件。' },
+      { key: 'windesk', label: '查看共享窗口', desc: '仅 Windows，且只限你在电脑上主动共享的窗口；你允许交互时，对方还能点窗口里的按钮。' }
+    ];
+    var HOURS = [['0.5', '30 分钟'], ['1', '1 小时'], ['2', '2 小时'], ['4', '4 小时'], ['8', '8 小时'], ['24', '24 小时']];
+
+    function el(tag, opts, kids) {
+      var n = document.createElement(tag); opts = opts || {};
+      if (opts.cls) n.className = opts.cls;
+      if (opts.text != null) n.textContent = String(opts.text);
+      Object.keys(opts.attrs || {}).forEach(function (k) { n.setAttribute(k, opts.attrs[k]); });
+      if (opts.click) n.addEventListener('click', opts.click);
+      (kids || []).forEach(function (c) { if (c) n.appendChild(c); });
+      return n;
+    }
+    function show(kids) { body.replaceChildren.apply(body, kids.filter(Boolean)); }
+    async function api(path, payload) {
+      var init = { credentials: 'same-origin', method: payload ? 'POST' : 'GET', headers: {} };
+      if (payload) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(payload); }
+      var r = await fetch(PREFIX + path, init);
+      if (r.status === 401) { login(); throw new Error('unauthorized'); }
+      var data = {};
+      try { data = await r.json(); } catch (e) {}
+      if (!r.ok) throw new Error(data.error || '请求失败（' + r.status + '）');
+      return data;
+    }
+    function login() { location.replace(PREFIX + '/login.html' + (code ? '#assist=' + code : '')); }
+    function link(text, page) { return el('a', { cls: 'btn btn-ghost', text: text, attrs: { href: PREFIX + page } }); }
+    function message(title, text, extra) {
+      document.getElementById('title').textContent = title;
+      show([el('p', { text: text }), extra || link('进入管理台', '/admin.html')]);
+    }
+    function fail(e) { if (e.message !== 'unauthorized') message('无法打开', e.message || '网络异常，请重新打开链接'); }
+
+    function checkbox(value, checked, label, extra, desc) {
+      var cb = el('input', { attrs: { type: 'checkbox', value: value } });
+      cb.checked = checked;
+      return { cb: cb, row: el('label', { cls: 'checkbox-row' }, [cb, el('span', {}, [
+        el('span', { text: label }), extra, desc && el('small', { text: desc })])]) };
+    }
+
+    function form(req, devices) {
+      var err = el('div', { cls: 'form-error', attrs: { role: 'alert' } });
+      var devs = devices.map(function (d) {
+        return checkbox(d.device_id, devices.length === 1, d.display_name, null,
+          (d.platform || '未知平台') + ' · ' + (d.status === 'online' ? '在线' : '离线，上线后对方才能使用'));
+      });
+      var perms = PERMISSIONS.map(function (p) {
+        var tags = el('span', {}, [
+          p.risk && el('span', { cls: 'badge badge-warning badge-plain', text: '高风险', attrs: { style: 'margin-left:6px' } }),
+          p.key !== 'basic' && req.permissions.indexOf(p.key) >= 0
+            && el('span', { cls: 'badge badge-brand badge-plain', text: '对方请求', attrs: { style: 'margin-left:6px' } })]);
+        var item = checkbox(p.key, p.key === 'basic', p.label, tags, p.desc);
+        if (p.key === 'basic') item.cb.disabled = true;
+        return item;
+      });
+      var hours = el('select', { cls: 'select', attrs: { id: 'hours' } }, HOURS.map(function (h) {
+        var o = el('option', { text: h[1], attrs: { value: h[0] } });
+        o.selected = h[0] === '1';
+        return o;
+      }));
+      var yes = el('button', { cls: 'btn btn-primary', text: '同意授权', attrs: { type: 'button' }, click: accept });
+      var no = el('button', { cls: 'btn btn-ghost', text: '拒绝', attrs: { type: 'button' }, click: decline });
+      function values(list) { return list.filter(function (i) { return i.cb.checked; }).map(function (i) { return i.cb.value; }); }
+      function busy(on) { yes.disabled = no.disabled = on; }
+      async function accept() {
+        var ids = values(devs);
+        if (!ids.length) { err.textContent = '请选择要授权的设备'; return; }
+        busy(true); err.textContent = '';
+        try {
+          var done = await api('/api/assist/accept', { code: code, device_ids: ids, permissions: values(perms), hours: hours.value });
+          code = '';
+          message('已授权', done.grantee + ' 可以使用你选择的设备，直到 '
+            + new Date(done.expires_at).toLocaleString('zh-CN', { hour12: false })
+            + '。你可以随时在管理台的「授权与协助」里收回，并在「日志」里查看对方做了什么。',
+            link('查看或收回授权', '/admin.html#assist'));
+        } catch (e) { if (e.message !== 'unauthorized') { err.textContent = e.message; busy(false); } }
+      }
+      async function decline() {
+        busy(true);
+        try { await api('/api/assist/decline', { code: code }); code = ''; message('已拒绝', '对方没有获得任何权限，这个链接也已失效。'); }
+        catch (e) { if (e.message !== 'unauthorized') { err.textContent = e.message; busy(false); } }
+      }
+      show([
+        el('div', {}, [el('div', { cls: 'assist-who', text: req.requester }), el('div', { cls: 'text-2', text: '请求临时使用你的设备' })]),
+        req.note && el('div', { cls: 'field' }, [el('span', { cls: 'label', text: '对方的说明' }), el('div', { cls: 'assist-note', text: req.note })]),
+        el('div', { cls: 'notice notice-warning' }, [el('span', { cls: 'notice-icon', text: '⚠' }),
+          el('span', { text: '只同意你认识、并且正在联系的人。如果有人自称客服或公安要求你打开这个页面，请直接拒绝。' })]),
+        el('div', { cls: 'field' }, [el('span', { cls: 'label', text: '授权哪台设备' }),
+          el('div', { cls: 'assist-options', attrs: { id: 'devices' } }, devs.map(function (i) { return i.row; }))]),
+        el('div', { cls: 'field' }, [el('span', { cls: 'label', text: '允许对方做什么' }),
+          el('div', { cls: 'assist-options', attrs: { id: 'permissions' } }, perms.map(function (i) { return i.row; }))]),
+        el('div', { cls: 'field' }, [el('label', { cls: 'label', text: '授权多久', attrs: { for: 'hours' } }), hours,
+          el('span', { cls: 'hint', text: '到时自动收回。已经开始执行的命令会跑完，之后不能再下发。' })]),
+        err, el('div', { cls: 'assist-actions' }, [no, yes])
+      ]);
+    }
+
+    (async function start() {
+      if (!code) { message('无法打开', '链接不完整。请重新打开对方发来的完整链接。'); return; }
+      try {
+        var me = await api('/api/session');
+        document.getElementById('me').textContent = '当前账号：' + (me.email || me.username);
+        var req = await api('/api/assist/lookup', { code: code });
+        var devices = ((await api('/api/devices')).devices || []).filter(function (d) { return d.enabled && !d.shared; });
+        if (!devices.length) {
+          message('还没有可授权的设备', req.requester + ' 请求临时使用你的设备，但你的账号下还没有设备。请先在管理台创建设备并安装设备端，再重新打开这个链接。',
+            link('去添加设备', '/admin.html#devices'));
+          return;
+        }
+        form(req, devices);
+      } catch (e) { fail(e); }
+    })();
+  })();
+  </script>
+</body>
+</html>

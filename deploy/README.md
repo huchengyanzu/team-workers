@@ -74,6 +74,12 @@ sudo systemctl enable --now team-workers.service
 
 `/downloads/` 改为分块发送，不再把安装包整个读进内存。客户端连续 60 秒不接收数据时断开。
 
+## 临时协助更新
+
+仅需更新 Hub，设备端不变，Skill 建议一起更新以显示设备主人。首次启动会自动新增 `assist_requests`、`device_grants` 两张表，并给 `tasks` 表增加 `grant_id` 列，请先备份数据库。新文件包括 `assist.py` 和 `ui/assist.html`。
+
+反向代理如果按路径放行，需要增加 `/assist.html` 和 `/api/assist`。`/assist.html` 不含账号数据，未登录也要能打开。
+
 ## 安全要点
 
 - 服务端只绑定回环，公网入口统一走反代。

@@ -57,6 +57,7 @@ from transfer_jobs import TransferJobs
 from security import (
     AuditLogger, CaptchaStore, LoginGuard, PasswordHasher, SessionStore, ResetCodeGuard,
 )
+import assist
 import user_store as US
 import mailer
 
@@ -288,6 +289,9 @@ class Hub:
                 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
                 """
             )
+            # 跨账号协助下发的任务记录来源授权，被授权人只能查看自己下发的任务
+            if "grant_id" not in {r[1] for r in c.execute("PRAGMA table_info(tasks)")}:
+                c.execute("ALTER TABLE tasks ADD COLUMN grant_id INTEGER NOT NULL DEFAULT 0")
 
     def _q(self, sql: str, args=()):
         with closing(sqlite3.connect(self.db_path)) as c, c:
@@ -473,12 +477,14 @@ class Hub:
         return True, old_name, ""
 
     # ---------- 任务 ----------
-    def create_task(self, device_id: str, tool: str, arguments: dict, owner_id: int) -> str:
+    def create_task(self, device_id: str, tool: str, arguments: dict, owner_id: int,
+                    grant_id: int = 0) -> str:
         task_id = new_id("task")
         self._x(
-            "INSERT INTO tasks(task_id,device_id,tool,args_json,state,created_at,owner_id) "
-            "VALUES(?,?,?,?,'queued',?,?)",
-            (task_id, device_id, tool, json.dumps(arguments, ensure_ascii=False), now_iso(), owner_id),
+            "INSERT INTO tasks(task_id,device_id,tool,args_json,state,created_at,owner_id,grant_id) "
+            "VALUES(?,?,?,?,'queued',?,?,?)",
+            (task_id, device_id, tool, json.dumps(arguments, ensure_ascii=False), now_iso(),
+             owner_id, grant_id),
         )
         return task_id
 
@@ -665,7 +671,8 @@ class Hub:
 
     async def dispatch_task(self, device_id: str, tool: str, arguments: dict,
                             owner_id: int,
-                            allowed_device_ids: list[str] | None = None) -> tuple[int, dict]:
+                            allowed_device_ids: list[str] | None = None,
+                            grant_id: int = 0) -> tuple[int, dict]:
         # 越权保护：设备不归调用者 → 当作不存在（不泄露设备是否属于他人）
         if not US.owns_device(self.db_path, owner_id, device_id):
             return 404, {"error": "设备不存在：%s" % device_id}
@@ -680,7 +687,7 @@ class Hub:
         if mode != "current" and (not isinstance(context, dict) or mode not in ("admin", "desktop", "normal")
                                   or mode not in context.get("modes", [])):
             return 400, {"error": "device execution mode unavailable"}
-        task_id = self.create_task(device_id, tool, arguments, owner_id)
+        task_id = self.create_task(device_id, tool, arguments, owner_id, grant_id)
         fut = asyncio.get_running_loop().create_future()
         self.pending[task_id] = fut
         conn.inflight.add(task_id)
@@ -743,6 +750,7 @@ class HttpApi:
         self.sessions = SessionStore()
         self.guard = LoginGuard()
         self.reset_guard = ResetCodeGuard()
+        self._assist_paths: set[tuple] = set()  # 协助期间已记录过的 (授权, 操作, 路径)
         self._temp_denied_at: dict[str, float] = {}  # 401 失败审计按 IP 每秒最多 1 条
 
     # ---------- 鉴权 ----------
@@ -819,6 +827,127 @@ class HttpApi:
         except sqlite3.Error:
             return False
         return bool(row and row[0] == 1)
+
+    # ---------- 跨账号协助 ----------
+    def _assist_access(self, user_id: int, device_id, permission: str,
+                       audit) -> tuple[dict | None, Response | None]:
+        """设备不归本人时查对方的授权。返回 (授权, 拒绝响应)；两者皆空则按原逻辑处理。"""
+        if not isinstance(device_id, str) or US.owns_device(self.db_path, user_id, device_id):
+            return None, None
+        grant, known = assist.access(self.db_path, user_id, device_id, permission)
+        if grant or not known:
+            return grant, None
+        label = US.TEMP_PERMISSION_LABELS[permission]
+        audit("assist_denied", target=device_id, target_owner_id=self.hub.device_owner_id(device_id),
+              detail="permission=" + permission, result="reject")
+        return None, json_resp(403, {"error": "对方没有授权「%s」" % label})
+
+    @staticmethod
+    def _assist_detail(grant: dict, tool: str, arguments: dict) -> str:
+        """写给设备主人看的操作内容：命令行或文件路径，不含文件内容和命令输出。"""
+        command = arguments.get("command")
+        if isinstance(command, list):
+            what = " ".join(str(x) for x in command)
+        else:
+            what = " ".join(str(arguments[k]) for k in ("path", "relative", "recipe", "job_id")
+                            if arguments.get(k))
+        return ("grant#%d %s %s" % (grant["id"], tool, what))[:600].rstrip()
+
+    def _assist_first_use(self, grant: dict, op: str, arguments: dict) -> bool:
+        """分块读写只在每个文件首次访问时记一条，不依赖控制端是否先发 stat/begin。"""
+        key = (grant["id"], op, str(arguments.get("path")), str(arguments.get("relative")))
+        if key in self._assist_paths:
+            return False
+        if len(self._assist_paths) >= 10000:
+            self._assist_paths.clear()
+        self._assist_paths.add(key)
+        return True
+
+    def _shared_devices(self, user_id: int) -> list[dict]:
+        """别人授权给我的设备，附授权信息；主人账号内的其他设备不会出现。"""
+        shared = assist.shared_devices(self.db_path, user_id)
+        out = []
+        for owner_id in dict.fromkeys(s["owner_id"] for s in shared.values()):
+            ids = [d for d, s in shared.items() if s["owner_id"] == owner_id]
+            for device in self.hub.list_devices(owner_id, device_ids=ids):
+                s = shared[device["device_id"]]
+                out.append(dict(device, shared={k: s[k] for k in ("owner", "expires_at", "permissions")}))
+        return out
+
+    def _uses_shared_device(self, user_id: int, body: dict) -> bool:
+        """后台编排接口是否点名了借用的设备（用于给出明确提示，不作为权限依据）。"""
+        rows = [body.get("source")]
+        for key in ("targets", "steps", "items"):
+            if isinstance(body.get(key), list):
+                rows.extend(body[key])
+        named = {r["device_id"] for r in rows
+                 if isinstance(r, dict) and isinstance(r.get("device_id"), str)}
+        if not named:
+            return False
+        shared = self._shared_devices(user_id)
+        if not shared:
+            return False
+        own = {v for d in self.hub.list_devices(user_id) for v in (d["device_id"], d["display_name"])}
+        return bool((named - own) & {v for d in shared for v in (d["device_id"], d["display_name"])})
+
+    def _assist_route(self, method: str, path: str, body: dict, user_id: int, audit) -> Response:
+        """协助请求与授权的管理接口，仅限网页会话（调用方已校验）。"""
+        no_store = {"Cache-Control": "no-store"}
+        if path == "/api/assist" and method == "GET":
+            return json_resp(200, assist.overview(self.db_path, user_id), no_store)
+        if path == "/api/assist/requests" and method == "POST":
+            note = body.get("note", "")
+            perms = assist.clean_permissions(body.get("permissions", []))
+            if not isinstance(note, str) or len(note) > 200 or perms is None:
+                return json_resp(400, {"error": "说明最多 200 字，且只能请求列出的权限"})
+            created = assist.create_request(self.db_path, user_id, note.strip(), perms)
+            if created is None:
+                return json_resp(429, {"error": "待处理的协助请求过多，请先取消不需要的"})
+            rid, code, expires_at = created
+            audit("assist_requested", target="assist#%d" % rid, detail="permissions=" + ",".join(perms))
+            return json_resp(200, {"id": rid, "code": code, "expires_at": expires_at}, no_store)
+        if path == "/api/assist/lookup" and method == "POST":
+            found, err = assist.lookup(self.db_path, body.get("code"), user_id)
+            return json_resp(200, found, no_store) if found else json_resp(404, {"error": err})
+        if path == "/api/assist/decline" and method == "POST":
+            done, err = assist.decline(self.db_path, body.get("code"), user_id)
+            if not done:
+                return json_resp(404, {"error": err})
+            audit("assist_declined", target="assist#%d" % done["id"], target_owner_id=done["requester_id"])
+            return json_resp(200, {"ok": True})
+        if path == "/api/assist/accept" and method == "POST":
+            ids = body.get("device_ids")
+            if (not isinstance(ids, list) or not 1 <= len(ids) <= 32
+                    or any(type(x) is not str or not 0 < len(x) <= 128 for x in ids)):
+                return json_resp(400, {"error": "请选择要授权的设备"})
+            perms = assist.clean_permissions(body.get("permissions"))
+            if perms is None:
+                return json_resp(400, {"error": US.PERM_FORMAT_ERR})
+            seconds, err = self._parse_hours(body.get("hours"))
+            if err or seconds > assist.MAX_GRANT_SECONDS:
+                return json_resp(400, {"error": err or "单次协助最长 24 小时"})
+            ids = sorted(set(ids))
+            grant, err = assist.accept(self.db_path, body.get("code"), user_id, ids, perms, seconds)
+            if not grant:
+                return json_resp(404, {"error": err})
+            audit("assist_granted", target="grant#%d" % grant["id"], target_owner_id=grant["grantee_id"],
+                  detail="to=%s devices=%s permissions=%s expires=%s" % (
+                      grant["grantee"], ",".join(ids), ",".join(perms), grant["expires_at"]))
+            return json_resp(200, {"ok": True, "id": grant["id"], "grantee": grant["grantee"],
+                                   "expires_at": grant["expires_at"], "permissions": perms})
+        kind, _, raw = path[len("/api/assist/"):].partition("/")
+        if method == "DELETE" and kind in ("requests", "grants") and re.fullmatch(r"[0-9]{1,18}", raw):
+            if kind == "requests":
+                if not assist.cancel_request(self.db_path, int(raw), user_id):
+                    return json_resp(404, {"error": "请求不存在或已处理"})
+                audit("assist_canceled", target="assist#" + raw)
+                return json_resp(200, {"ok": True})
+            ended = assist.end_grant(self.db_path, int(raw), user_id)
+            if not ended:
+                return json_resp(404, {"error": "授权不存在或已结束"})
+            audit("assist_ended", target="grant#" + raw, target_owner_id=ended["other_id"])
+            return json_resp(200, {"ok": True})
+        return json_resp(404, {"error": "not found"})
 
     def _audit_temp_token_denied(self, ip: str) -> None:
         """401 失败审计按 IP 每秒最多 1 条，防止日志刷爆。"""
@@ -899,7 +1028,7 @@ class HttpApi:
         return sorted(scope.allowed_device_ids) if scope is not None else None
 
     def _static(self, name: str) -> Response:
-        allowed = {"login.html", "admin.html", "work.html", "theme.css", "favicon.png"}
+        allowed = {"login.html", "admin.html", "work.html", "assist.html", "theme.css", "favicon.png"}
         if name not in allowed:
             return json_resp(404, {"error": "not found"})
         path = UI_DIR / name
@@ -1046,7 +1175,7 @@ class HttpApi:
         # 浏览器默认请求 /favicon.ico；统一用新图标 PNG 返回（浏览器接受 image/png）
         if method == "GET" and path == "/favicon.ico":
             return self._static("favicon.png")
-        if method == "GET" and path in ("/", "/login.html", "/theme.css", "/favicon.png"):
+        if method == "GET" and path in ("/", "/login.html", "/assist.html", "/theme.css", "/favicon.png"):
             return self._static("login.html" if path == "/" else path.lstrip("/"))
         if method in ("GET", "HEAD") and path.startswith("/downloads/"):
             return self._download(path[len("/downloads/"):])
@@ -1190,6 +1319,15 @@ class HttpApi:
             return json_resp(200, data)
         if method == "GET" and path == "/work.html":
             return self._static("work.html")
+        if path == "/api/assist" or path.startswith("/api/assist/"):
+            if via != "session":
+                return json_resp(403, {"error": "请登录网页后管理协助授权"})
+            return self._assist_route(method, path, body, owner_id, audit)
+        if (scope is None and method == "POST"
+                and path in ("/api/transfers", "/api/work", "/api/work/preview", "/api/plans")
+                and self._uses_shared_device(owner_id, body)):
+            return json_resp(400, {"error": "别人授权的设备不支持设备间传输、工作流和计划，"
+                                            "请直接执行命令，或用 upload / download 传文件"})
         if path == "/api/transfers" or path.startswith("/api/transfers/"):
             if method == "POST" and via == "session" and headers.get("x-work-request") != "1":
                 return json_resp(403, {"error": "missing work request header"})
@@ -1220,9 +1358,12 @@ class HttpApi:
                 owner_id, self._log_scope(user, scope),
                 device_ids=sorted(scope.allowed_device_ids) if scope else None))
         if method == "GET" and path == "/api/devices":
-            return json_resp(200, {"devices": self.hub.list_devices(
-                owner_id, device_ids=sorted(scope.allowed_device_ids) if scope else None),
-                "hub_version": VERSION})
+            devices = self.hub.list_devices(
+                owner_id, device_ids=sorted(scope.allowed_device_ids) if scope else None)
+            # 临时 Token 不能使用别人授权的设备：授权不可转授
+            if scope is None:
+                devices += self._shared_devices(owner_id)
+            return json_resp(200, {"devices": devices, "hub_version": VERSION})
         # ===== 临时 Token 管理（仅本人会话登录，不要求 admin） =====
         if path == "/api/temp-tokens" and method == "POST":
             if via != "session":
@@ -1430,10 +1571,15 @@ class HttpApi:
             arguments = body.get("arguments")
             if not isinstance(device_id, str) or len(device_id) > 128 or not valid_windesk(arguments):
                 return json_resp(400, {"error": "invalid WinDesk request"})
-            status, result = await self.hub.windesk(device_id, arguments, owner_id)
+            grant, denied = (None, None) if scope else self._assist_access(
+                owner_id, device_id, "windesk", audit)
+            if denied:
+                return denied
+            run_as = grant["owner_id"] if grant else owner_id
+            status, result = await self.hub.windesk(device_id, arguments, run_as)
             if arguments["op"] != "chunk" or not result.get("ok"):
-                audit("windesk", target=device_id, target_owner_id=owner_id,
-                      detail="op=" + arguments["op"], result="ok" if result.get("ok") else "fail")
+                audit("windesk", target=device_id, target_owner_id=run_as,
+                      detail=("grant#%d " % grant["id"] if grant else "") + "op=" + arguments["op"], result="ok" if result.get("ok") else "fail")
             return json_resp(status, result)
         if method == "POST" and path == "/api/transfer":
             device_id = str(body.get("device_id", ""))[:128]
@@ -1444,10 +1590,18 @@ class HttpApi:
             if not isinstance(arguments, dict) or arguments.get("op") not in (
                     "stat", "read", "begin", "append", "commit", "scan", "mkdir"):
                 return json_resp(400, {"error": "invalid transfer operation"})
-            status, result = await self.hub.transfer(device_id, arguments, owner_id)
-            if arguments["op"] in ("stat", "begin", "commit", "scan", "mkdir") or not result.get("ok"):
-                audit("file_transfer", target=device_id, target_owner_id=owner_id,
-                      detail="op=" + arguments["op"], result="ok" if result.get("ok") else "fail")
+            grant, denied = (None, None) if scope else self._assist_access(
+                owner_id, device_id, "transfer", audit)
+            if denied:
+                return denied
+            run_as = grant["owner_id"] if grant else owner_id
+            status, result = await self.hub.transfer(device_id, arguments, run_as)
+            first = bool(grant) and self._assist_first_use(grant, arguments["op"], arguments)
+            if (first or arguments["op"] in ("stat", "begin", "commit", "scan", "mkdir")
+                    or not result.get("ok")):
+                audit("file_transfer", target=device_id, target_owner_id=run_as,
+                      detail=self._assist_detail(grant, arguments["op"], arguments) if grant
+                      else "op=" + arguments["op"], result="ok" if result.get("ok") else "fail")
             return json_resp(status, result)
         if method == "POST" and path == "/api/tasks":
             device_id = str(body.get("device_id", ""))[:128]
@@ -1464,17 +1618,26 @@ class HttpApi:
             timeout = arguments.get("timeout")
             if timeout is not None and (type(timeout) not in (float, int) or not 0 < timeout <= 86400):
                 return json_resp(400, {"error": "timeout must be in (0, 86400] seconds"})
+            grant, denied = (None, None) if scope else self._assist_access(
+                owner_id, device_id, "exec", audit)
+            if denied:
+                return denied
             status, result = await self.hub.dispatch_task(
-                device_id, tool, arguments, owner_id,
-                allowed_device_ids=sorted(scope.allowed_device_ids) if scope else None)
+                device_id, tool, arguments, grant["owner_id"] if grant else owner_id,
+                allowed_device_ids=sorted(scope.allowed_device_ids) if scope else None,
+                grant_id=grant["id"] if grant else 0)
             audit("task_dispatch", target=device_id, target_owner_id=device_owner,
-                  detail="tool=%s" % tool,
+                  detail=self._assist_detail(grant, tool, arguments) if grant else "tool=%s" % tool,
                   result="ok" if status == 200 else ("offline" if status == 409 else "fail"))
             return json_resp(status, result)
         if method == "GET" and path.startswith("/api/tasks/"):
             task_id = quote(path.split("/")[3], safe="")
             if not US.owns_task(self.db_path, owner_id, task_id):
-                return json_resp(404, {"error": "task not found"})
+                borrowed = assist.task_access(self.db_path, owner_id, task_id) if scope is None else ""
+                if borrowed == "ended":
+                    return json_resp(403, {"error": "对方的授权已结束，不能再查看任务结果"})
+                if not borrowed:
+                    return json_resp(404, {"error": "task not found"})
             # 临时 token 只能查被授权设备上的任务，越权按不存在处理
             if scope is not None:
                 did = US.task_device_id(self.db_path, task_id)

@@ -1,7 +1,7 @@
 <!doctype html>
 <!--
  * admin.html — team-workers 服务端管理后台（登录后）
- * 用途：概览 / 设备管理 / 用户管理（仅超管） / 操作日志 / 下载中心 五个视图，左侧导航 + 主内容区。
+ * 用途：概览 / 设备管理 / 授权与协助 / 用户管理（仅超管） / 操作日志 / 下载中心 六个视图，左侧导航 + 主内容区。
  * 对接接口：
  *   GET    /api/session                        -> {username,role}（401 跳登录）
  *   POST   /api/logout
@@ -12,6 +12,7 @@
  *   POST   /api/admin/devices/<id>/key         -> {key}
  *   DELETE /api/admin/devices/<id>
  *   POST   /api/admin/devices/<id>/rename    body {display_name} -> {ok,display_name}
+ *   GET|POST|DELETE /api/assist...             跨账号协助的请求与授权
  *   GET    /api/logs?month=YYYYMM&actor=&action=&result=&page=1 -> {rows,total,pages}
  * 安全：所有服务端数据经 el()/textContent 写入，绝不 innerHTML 拼接不可信内容。
 -->
@@ -61,6 +62,10 @@
           <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="4" width="16" height="17" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="m8 12 3 3 5-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
           <span class="nav-text"><span class="nav-label">任务中心</span></span>
         </a>
+        <button class="nav-item" data-view="assist">
+          <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.8"/><circle cx="16.5" cy="15.5" r="3" stroke="currentColor" stroke-width="1.8"/><path d="M13 6h3a3 3 0 0 1 3 3v1M11 18H8a3 3 0 0 1-3-3v-1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+          <span class="nav-text"><span class="nav-label">授权与协助</span></span>
+        </button>
         <button class="nav-item" data-view="logs">
           <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 4h14M5 9h14M5 14h9M5 19h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="19" cy="17" r="2.5" stroke="currentColor" stroke-width="1.6"/></svg></span>
           <span class="nav-text"><span class="nav-label">日志</span></span>
@@ -169,6 +174,53 @@
               </tr></thead>
               <tbody id="devices-body"></tbody>
             </table></div>
+          </div>
+          <div class="card hidden" id="shared-devices">
+            <div class="card-head"><div>
+              <h2 class="card-title">别人授权给我的设备</h2>
+              <div class="card-sub">设备仍归对方所有，到期后自动从这里消失</div>
+            </div></div>
+            <div class="table-wrap"><table class="table">
+              <thead><tr><th>显示名</th><th>设备 ID</th><th>设备主人</th><th>平台</th><th>状态</th><th>权限</th><th>剩余时间</th></tr></thead>
+              <tbody id="shared-body"></tbody>
+            </table></div>
+          </div>
+        </section>
+
+        <!-- ============ 视图：授权与协助 ============ -->
+        <section id="view-assist" class="view hidden">
+          <div class="inline-error hidden" id="assist-error" role="alert">
+            <span id="assist-error-text"></span>
+            <button class="btn btn-ghost btn-sm" id="assist-retry" type="button">重试</button>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div><h2 class="card-title">临时使用别人的设备</h2>
+                <div class="card-sub">生成链接发给对方，对方用自己的账号同意后，你和你的 AI 就能在限定时间内使用那台设备</div></div>
+              <button class="btn btn-primary" id="btn-assist" type="button">请求协助</button>
+            </div>
+            <div class="table-wrap"><table class="table">
+              <thead><tr><th>设备主人</th><th>设备</th><th>权限</th><th>到期时间</th><th>状态</th><th class="nowrap">操作</th></tr></thead>
+              <tbody id="assist-received"></tbody>
+            </table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><div><h2 class="card-title">我授权给别人的</h2>
+              <div class="card-sub">可随时收回。对方做过的操作记录在「日志」里</div></div></div>
+            <div class="table-wrap"><table class="table">
+              <thead><tr><th>授权给</th><th>设备</th><th>权限</th><th>到期时间</th><th>状态</th><th class="nowrap">操作</th></tr></thead>
+              <tbody id="assist-given"></tbody>
+            </table></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div><h2 class="card-title">临时 Token</h2>
+                <div class="card-sub">把自己的设备临时交给一个控制端使用，对方不需要账号</div></div>
+              <div class="row gap-2">
+                <button class="btn btn-ghost" id="btn-temp-list" type="button">查看</button>
+                <button class="btn btn-ghost" id="btn-temp-issue" type="button">下发临时 Token</button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -921,7 +973,7 @@
         try {
           var res = await api('/api/devices');
           if (!res.ok) throw new Error(tempApiError(res, '设备列表加载失败'));
-          renderDevices((res.data && res.data.devices) || [], null);
+          renderDevices(((res.data && res.data.devices) || []).filter(function (d) { return !d.shared; }), null);
         } catch (e) {
           if (e.message === 'unauthorized') return;
           renderDevices([], e.message || '网络异常，请重试');
@@ -1444,7 +1496,8 @@
         if (!res.ok) throw new Error((res.data && res.data.error) || '设备列表加载失败');
         var list = (res.data && res.data.devices) || [];
         reportHubVersion(res.data);
-        currentDevices = list;
+        currentDevices = list.filter(function (d) { return !d.shared; });
+        renderSharedDevices(list.filter(function (d) { return d.shared; }));
         devicesLoaded = true;
         renderDevices();
       } catch (e) {
@@ -1462,6 +1515,125 @@
         toast('设备列表加载失败', 'err');
       } finally { body.removeAttribute('aria-busy'); }
     }
+    function renderSharedDevices(list) {
+      var body = $('shared-body'); clear(body);
+      $('shared-devices').classList.toggle('hidden', !list.length);
+      list.forEach(function (d) {
+        body.appendChild(el('tr', {}, [
+          el('td', { text: textOf(d.display_name) }),
+          el('td', { cls: 'mono truncate', text: textOf(d.device_id), title: textOf(d.device_id) }),
+          el('td', { text: d.shared.owner }),
+          el('td', {}, [badge(textOf(d.platform), 'badge-plain')]),
+          el('td', {}, [statusNode(d.status)]),
+          el('td', {}, [assistPerms(d.shared.permissions)]),
+          el('td', { cls: 'nowrap', text: remainingText(d.shared.expires_at) })
+        ]));
+      });
+    }
+
+    /* ---------- 授权与协助（跨账号） ---------- */
+    var ASSIST_PERMISSIONS = [
+      { key: 'basic', label: '查看状态' }, { key: 'exec', label: '执行命令' },
+      { key: 'transfer', label: '传输文件' }, { key: 'windesk', label: '查看共享窗口' }
+    ];
+    function assistPerms(perms) {
+      return el('span', { attrs: { style: 'display:inline-flex;flex-wrap:wrap;gap:4px' } },
+        ASSIST_PERMISSIONS.filter(function (p) { return (perms || []).indexOf(p.key) >= 0; })
+          .map(function (p) { return badge(p.label, 'badge-plain'); }));
+    }
+    function remainingText(expires) {
+      return fmtRemaining(Math.floor((new Date(expires).getTime() - Date.now()) / 1000), 'active');
+    }
+    async function loadAssist() {
+      $('assist-error').classList.add('hidden');
+      try {
+        var res = await api('/api/assist');
+        if (!res.ok) throw new Error(res.data.error);
+        renderAssist(res.data);
+      } catch (e) {
+        if (e.message === 'unauthorized') return;
+        $('assist-error-text').textContent = e.message || '网络异常，请重试';
+        $('assist-error').classList.remove('hidden');
+      }
+    }
+    function renderAssist(data) {
+      function row(who, devices, perms, expires, status, action) {
+        return el('tr', {}, [
+          el('td', { text: who }), el('td', { text: devices }), el('td', {}, [assistPerms(perms)]),
+          el('td', { cls: 'nowrap text-2', text: fmtTs(expires) }), el('td', {}, [status]),
+          el('td', { cls: 'nowrap' }, [action || false])
+        ]);
+      }
+      function end(kind, id, question, okMsg) {
+        return async function () {
+          if (!confirm(question)) return;
+          try {
+            var res = await api('/api/assist/' + kind + '/' + id, { method: 'DELETE' });
+            toast(res.ok ? okMsg : res.data.error, res.ok ? '' : 'err');
+            loadAssist();
+          } catch (e) { if (e.message !== 'unauthorized') toast('网络异常，请重试', 'err'); }
+        };
+      }
+      function grants(list, button, question, okMsg) {
+        return list.map(function (g) {
+          var status = g.active ? badge('剩余 ' + remainingText(g.expires_at), 'badge-success')
+            : badge(!g.ended_at ? '已到期' : g.ended_by_me ? '已由我结束' : '已结束', 'badge-plain');
+          return row(g.with, g.devices.map(function (d) { return d.display_name; }).join('、'), g.permissions,
+            g.expires_at, status, g.active && el('button', { cls: 'btn btn-ghost btn-sm', text: button,
+              on: { click: end('grants', g.id, question.replace('%s', g.with), okMsg) } }));
+        });
+      }
+      function fill(id, rows, empty) {
+        var body = $(id); clear(body);
+        if (!rows.length) rows = [el('tr', { cls: 'empty-row' }, [el('td', { text: empty, attrs: { colspan: '6' } })])];
+        rows.forEach(function (r) { body.appendChild(r); });
+      }
+      var waiting = data.requests.map(function (r) {
+        return row('等待对方同意', r.note || '—', r.permissions, r.expires_at, badge('待同意', 'badge-warning'),
+          el('button', { cls: 'btn btn-ghost btn-sm', text: '取消请求',
+            on: { click: end('requests', r.id, '取消后，已发出的链接会失效。确定取消吗？', '请求已取消') } }));
+      });
+      fill('assist-received', waiting.concat(grants(data.received, '提前结束', '结束后将不能再使用 %s 的设备。确定吗？', '已结束')),
+        '还没有。点「请求协助」生成链接。');
+      fill('assist-given', grants(data.given, '立即收回', '收回后 %s 不能再下发新的操作，已经开始的命令会跑完。确定收回吗？', '授权已收回'),
+        '你还没有把设备授权给别人。');
+    }
+    function openAssistModal() {
+      var note = el('input', { cls: 'input', attrs: { id: 'assist-note', maxlength: '200', placeholder: '例如：帮你看看电脑为什么变慢' } });
+      var picks = ASSIST_PERMISSIONS.slice(1).map(function (p) {
+        var cb = el('input', { attrs: { type: 'checkbox', value: p.key } });
+        return { cb: cb, row: el('label', { cls: 'checkbox-row' }, [cb, el('span', { text: p.label })]) };
+      });
+      var err = el('div', { cls: 'form-error', attrs: { role: 'alert' } });
+      var submitBtn = el('button', { cls: 'btn btn-primary', text: '生成链接', on: { click: submit } });
+      async function submit() {
+        submitBtn.disabled = true; err.textContent = '';
+        try {
+          var res = await api('/api/assist/requests', { method: 'POST', body: { note: note.value.trim(),
+            permissions: picks.filter(function (p) { return p.cb.checked; }).map(function (p) { return p.cb.value; }) } });
+          if (!res.ok) throw new Error(res.data.error);
+          showAssistLink(location.origin + url('/assist.html') + '#' + res.data.code, res.data.expires_at);
+          loadAssist();
+        } catch (e) { if (e.message !== 'unauthorized') { err.textContent = e.message || '网络异常，请重试'; submitBtn.disabled = false; } }
+      }
+      openModal(modalShell('请求协助', [
+        el('div', { cls: 'field' }, [el('label', { cls: 'label', text: '说明（对方会看到）', attrs: { for: 'assist-note' } }), note]),
+        el('div', { cls: 'field' }, [el('span', { cls: 'label', text: '希望得到的权限' })].concat(picks.map(function (p) { return p.row; }),
+          [el('span', { cls: 'hint', text: '默认只能查看状态。这里只是告诉对方你需要什么，是否允许由对方逐项决定。' })])),
+        err
+      ], [el('button', { cls: 'btn btn-ghost', text: '取消', on: { click: closeModal } }), submitBtn]));
+    }
+    function showAssistLink(link, expires) {
+      openModal(modalShell('把链接发给对方', [
+        el('div', { cls: 'key-box', attrs: { id: 'assist-link' } }, [el('span', { text: link })]),
+        el('div', { cls: 'hint', text: '链接只显示这一次，只能用一次，' + fmtTs(expires) + ' 前有效。对方需要登录自己的账号，并已添加要授权的设备。' }),
+        el('div', { cls: 'hint', text: '请直接发给对方本人：任何登录用户打开链接，都可以把自己的设备授权给你，但不会因此得到你的设备。' })
+      ], [
+        el('button', { cls: 'btn btn-ghost', text: '关闭', on: { click: closeModal } }),
+        el('button', { cls: 'btn btn-primary', text: '复制链接', on: { click: function () { copyText(link, '链接已复制'); } } })
+      ]));
+    }
+
     async function toggleDevice(id, enabled) {
       try {
         var res = await api('/api/admin/devices/' + encodeURIComponent(id) + '/enabled', { method: 'POST', body: { enabled: enabled } });
@@ -1704,12 +1876,13 @@
     }
 
     /* ---------- 导航与初始化 ---------- */
-    var TITLES = { overview: '概览', devices: '设备管理', logs: '操作日志', users: '用户管理', downloads: '下载中心' };
+    var TITLES = { overview: '概览', devices: '设备管理', assist: '授权与协助', logs: '操作日志', users: '用户管理', downloads: '下载中心' };
     var loaded = {};
     var currentView = 'overview';
     function loadView(name) {
       if (name === 'overview') return loadOverview();
       else if (name === 'devices') return loadDevices();
+      else if (name === 'assist') return loadAssist();
       else if (name === 'logs') return loadLogs();
       else if (name === 'users') return loadUsers();
       else if (name === 'downloads') renderDownloads();
@@ -1725,7 +1898,7 @@
       });
       document.querySelectorAll('section.view').forEach(function (v) { v.classList.toggle('hidden', v.id !== 'view-' + name); });
       $('bar-title').textContent = TITLES[name] || '';
-      if (!loaded[name] || name === 'devices') { loaded[name] = true; loadView(name); }
+      if (!loaded[name] || name === 'devices' || name === 'assist') { loaded[name] = true; loadView(name); }
     }
 
     async function init() {
@@ -1742,7 +1915,7 @@
         // 日志可见范围提示：后端已强制隔离，这里只做说明，不作为权限依据
         var scopeText = currentRole === 'admin'
           ? '管理员：可见全部日志'
-          : '仅可见你本人及你名下设备的日志';
+          : '仅可见你本人的操作，以及别人在你名下设备上的操作';
         var scopeHintOverview = $('overview-log-scope');
         if (scopeHintOverview) scopeHintOverview.textContent = scopeText;
         var scopeHintLogs = $('log-scope-hint');
@@ -1766,6 +1939,10 @@
       });
       $('goto-logs').addEventListener('click', function () { switchView('logs'); });
       $('btn-create').addEventListener('click', openCreateModal);
+      $('btn-assist').addEventListener('click', openAssistModal);
+      $('assist-retry').addEventListener('click', loadAssist);
+      $('btn-temp-list').addEventListener('click', openTempTokenListModal);
+      $('btn-temp-issue').addEventListener('click', openTempTokenModal);
       $('btn-change-pwd').addEventListener('click', openChangePwdModal);
       $('device-search').addEventListener('input', renderDevices);
       $('device-status-filter').addEventListener('change', renderDevices);
@@ -1824,7 +2001,8 @@
         if (currentView === 'devices' && !document.hidden && !$('modal-root').firstChild &&
             !body.contains(document.activeElement) && !body.hasAttribute('aria-busy')) loadDevices();
       }, 20000);
-      switchView('overview');
+      // 同意页等处可直接打开指定视图
+      switchView(location.hash === '#assist' ? 'assist' : location.hash === '#devices' ? 'devices' : 'overview');
     }
     init();
   })();

@@ -27,6 +27,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import assist
 from security import PasswordHasher, now_iso
 
 
@@ -87,6 +88,7 @@ def init_schema(db_path: str) -> None:
             CREATE INDEX IF NOT EXISTS idx_temp_tokens_user_active ON temp_tokens(user_id, revoked_at, expires_at);
             """
         )
+        assist.create_tables(c)
         # 旧库补 temp_tokens.permissions 列（SQLite 无 ADD COLUMN IF NOT EXISTS）。
         # 补列后旧行取默认值 '[]'（无权限，fail-closed）；重复调用幂等。
         tcols = {r[1] for r in c.execute("PRAGMA table_info(temp_tokens)").fetchall()}
@@ -656,6 +658,7 @@ def set_enabled(db_path: str, uid: int, enabled: bool) -> None:
         if not enabled:
             # 同事务撤销该用户全部临时 token，避免禁用后仍有临时凭证可用
             revoke_temp_tokens_by_user(db_path, uid, conn=c)
+            assist.end_for_user(c, uid)
 
 
 def delete_user(db_path: str, uid: int) -> tuple[bool, str]:
@@ -674,6 +677,7 @@ def delete_user(db_path: str, uid: int) -> tuple[bool, str]:
             return False, "该用户仍有设备，请先删除或转移设备"
         c.execute("DELETE FROM users WHERE id=?", (uid,))
         delete_temp_tokens_by_user(db_path, uid, conn=c)
+        assist.delete_for_user(c, uid)
     return True, ""
 
 

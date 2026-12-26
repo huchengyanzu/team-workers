@@ -463,7 +463,11 @@ def cmd_list(args: argparse.Namespace) -> None:
         state_cn = "在线" if state == "online" else "离线"
         seen = str(d.get("last_seen", ""))
         enabled = "启用" if d.get("enabled") else "禁用"
-        print(f"{did:<18} {name:<20} {plat:<10} {state_cn}({state})/{enabled:<6} {seen}")
+        shared = d.get("shared")
+        # 借来的设备归别人所有：标明主人和到期时间，避免当成自己的设备操作
+        note = "  [%s 授权，%s 到期]" % (shared.get("owner"), shared.get("expires_at")) \
+            if isinstance(shared, dict) else ""
+        print(f"{did:<18} {name:<20} {plat:<10} {state_cn}({state})/{enabled:<6} {seen}{note}")
 
 
 def print_result(result: Any) -> None:

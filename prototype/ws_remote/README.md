@@ -16,6 +16,7 @@
 | `device_web.py` | 设备端本地配置服务（仅回环、免登录、防 CSRF） |
 | `client.py` | 控制端 CLI（skill 脚本雏形） |
 | `user_store.py` | 用户、控制 Token、[临时 Token](../../docs/temp-tokens.md) |
+| `assist.py` | 跨账号[临时协助](../../docs/assist.md)的请求与授权 |
 | `workflows.py` / `recipes.py` | 持久工作流、定时与设备端登记脚本 |
 | `plans.py` | 多设备命令计划的预览与确认 |
 | `transfer_jobs.py` / `transfer_device.py` | 设备间传输的调度与设备端执行，见[文件传输](../../docs/transfers.md) |
@@ -61,6 +62,7 @@ REST API（控制端 ↔ 服务端，头 `X-Control-Token`；或浏览器会话 
 - `POST /api/tasks {device_id,tool,arguments}`　下发任务（15s 同步等待，超时返回 task_id）
 - `GET /api/tasks/{id}`　查任务结果
 - `POST|GET /api/temp-tokens`、`PATCH|DELETE /api/temp-tokens/{id}`　管理临时 Token（仅网页会话）
+- `/api/assist`　协助请求、同意、收回与列表（仅网页会话）
 - `/api/transfers`、`/api/work`、`/api/plans`　设备间传输、工作流、命令计划
 - `GET /api/overview`　概览；`GET /api/logs?month=YYYYMM&actor=&action=&result=&page=`　按月审计
 
