@@ -1,6 +1,6 @@
 /* =============================================================================
- * theme.css — team-workers 三页共用设计系统
- * 用途：为 login.html / admin.html / device.html 提供统一的设计 token 与组件样式。
+ * theme.css — team-workers 各页共用设计系统
+ * 用途：为 login.html / admin.html / work.html / assist.html / device.html 提供统一的设计 token 与组件样式。
  * 设计原则：现代、克制、专业；深蓝灰主色 + 青蓝强调色；柔和阴影、适度圆角。
  * 零外部依赖：系统字体栈，无 CDN / 外部字体；支持响应式与 prefers-color-scheme 暗色。
  * ============================================================================= */
@@ -342,7 +342,7 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; letter-spacing: -.01em; }
 .brand-name b { color: var(--c-brand); }
 
 /* ---------------------------------------------------------------------------
- * 16. 应用外壳：左侧导航 + 主内容（admin.html）
+ * 16. 应用外壳：左侧导航 + 主内容（admin.html / work.html）
  * ------------------------------------------------------------------------- */
 .app { display: flex; min-height: 100vh; }
 .sidebar {
@@ -492,6 +492,55 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; letter-spacing: -.01em; }
 .dl-foot .badge { font-size: 11px; padding: 2px 8px; }
 
 /* ---------------------------------------------------------------------------
+ * 16.2 任务中心（work.html）—— 类名统一用 task- 前缀，避免与设备端的 .step 等冲突
+ * ------------------------------------------------------------------------- */
+.work-page [hidden] { display: none !important; }
+.work-page small { display: block; font-size: 12px; line-height: 1.6; }
+.work-page .badge { flex: none; white-space: nowrap; }
+.task-text, .task-error, .file-job small { overflow-wrap: anywhere; }
+.task-error { color: var(--c-danger); font-size: 13px; }
+.task-empty { padding: var(--sp-6) var(--sp-4); text-align: center; font-size: 13px; color: var(--c-muted); }
+.meter { display: block; appearance: none; width: 100%; height: 6px; margin-top: 4px; border: 0; border-radius: var(--r-pill); overflow: hidden; background: var(--c-surface-3); }
+.meter::-webkit-progress-bar { background: var(--c-surface-3); }
+.meter::-webkit-progress-value { background: var(--c-brand); border-radius: var(--r-pill); }
+.meter::-moz-progress-bar { background: var(--c-brand); border-radius: var(--r-pill); }
+.task-row { cursor: pointer; }
+.task-name { min-width: 220px; max-width: 420px; }
+.task-name strong { display: block; }
+.task-progress { min-width: 170px; }
+.file-job { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px var(--sp-6); padding: var(--sp-4) var(--sp-6); font-size: 13px; }
+.file-job + .file-job { border-top: 1px solid var(--c-border); }
+.file-job > * { grid-column: 1; }
+.file-job > .table-actions { grid-column: 2; grid-row: 1 / span 4; align-items: center; align-self: center; }
+.file-net { margin-top: var(--sp-2); padding: var(--sp-3); border-radius: var(--r-sm); background: var(--c-surface-2); font-size: 12px; }
+.task-more summary { width: fit-content; cursor: pointer; font-size: 12.5px; color: var(--c-brand-2); }
+.task-round { padding: var(--sp-2) 0; font-size: 13px; }
+.task-step { display: flex; flex-direction: column; gap: 4px; padding-top: var(--sp-4); border-top: 1px solid var(--c-border); font-size: 13px; }
+.task-output {
+  margin: var(--sp-2) 0 0; padding: var(--sp-3) var(--sp-4); max-height: 280px; overflow: auto;
+  border-radius: var(--r-sm); background: var(--c-ink); color: #dbeafe;
+  font: 12px/1.65 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.work-page fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.work-page .input:disabled { opacity: .55; background: var(--c-surface-2); }
+.work-page details > summary { cursor: pointer; font-size: 13px; color: var(--c-brand-2); }
+.task-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
+details > .task-fields { margin: var(--sp-3) 0; }
+.task-devices { max-height: 260px; overflow: auto; border: 1px solid var(--c-border); border-radius: var(--r-sm); }
+.task-devices .checkbox-row { gap: var(--sp-3); padding: 10px var(--sp-3); }
+.task-devices .checkbox-row + .checkbox-row { border-top: 1px solid var(--c-border); }
+.task-devices .checkbox-row:has(:checked) { background: var(--c-brand-soft); }
+.task-devices input { flex: none; }
+/* 原生 dialog：焦点约束与 Esc 由浏览器处理，外观沿用 .modal */
+dialog.modal { margin: auto; padding: 0; color: inherit; }
+dialog.modal::backdrop { background: rgba(15, 23, 42, .55); backdrop-filter: blur(2px); }
+dialog .modal-head, dialog .modal-foot { position: sticky; z-index: 1; background: var(--c-surface); }
+dialog .modal-head { top: 0; gap: var(--sp-3); }
+dialog .modal-foot { bottom: 0; }
+dialog .modal-title { min-width: 0; overflow-wrap: anywhere; }
+.modal-task { max-width: 760px; }
+
+/* ---------------------------------------------------------------------------
  * 17. 设备端轻量外壳（device.html）
  * ------------------------------------------------------------------------- */
 .device-shell { max-width: 960px; margin: 0 auto; padding: var(--sp-6) var(--sp-5) var(--sp-12); }
@@ -637,6 +686,9 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; letter-spacing: -.01em; }
   .filters .btn { width: 100%; }
   .pager-btns { width: 100%; }
   .download-grid { grid-template-columns: 1fr; }
+  .file-job { grid-template-columns: minmax(0, 1fr); padding-left: var(--sp-4); padding-right: var(--sp-4); }
+  .file-job > .table-actions { grid-column: 1; grid-row: auto; }
+  dialog .modal-head, dialog .modal-body, dialog .modal-foot { padding-left: var(--sp-4); padding-right: var(--sp-4); }
   .nav-item { padding: 8px 10px; gap: 6px; }
   .nav-item .nav-label { display: inline; font-size: 12.5px; }
   #toast-root { right: var(--sp-3); left: var(--sp-3); bottom: var(--sp-3); }

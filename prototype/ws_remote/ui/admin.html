@@ -2001,8 +2001,10 @@
         if (currentView === 'devices' && !document.hidden && !$('modal-root').firstChild &&
             !body.contains(document.activeElement) && !body.hasAttribute('aria-busy')) loadDevices();
       }, 20000);
-      // 同意页等处可直接打开指定视图
-      switchView(location.hash === '#assist' ? 'assist' : location.hash === '#devices' ? 'devices' : 'overview');
+      // 任务中心侧栏、同意页等处通过 #<视图> 直接打开对应页面
+      var start = location.hash.slice(1);
+      switchView($('view-' + start) ? start : 'overview');
+      if (start === 'password') openChangePwdModal();
     }
     init();
   })();

@@ -7,12 +7,23 @@ const vm = require('node:vm');
 const html = fs.readFileSync(path.join(__dirname,'ui/work.html'),'utf8');
 const code = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 assert.doesNotMatch(code,/innerHTML|insertAdjacentHTML|document\.write/);
+// 侧栏与管理台一致；页面不自带样式，类名不与设备端步骤条 .step 冲突
+const admin = fs.readFileSync(path.join(__dirname,'ui/admin.html'),'utf8');
+const css = fs.readFileSync(path.join(__dirname,'ui/theme.css'),'utf8');
+const labels = page => Array.from(page.split('</aside>')[0].matchAll(/nav-label">([^<]+)</g),m=>m[1]);
+assert.deepEqual(labels(html).filter(name=>name!=='用户管理'),labels(admin));
+for (const [,view] of html.matchAll(/href="admin\.html#(\w+)"/g)) assert.ok(view==='password' || admin.includes("'view-"+view+"'") || admin.includes('id="view-'+view+'"'),view);
+assert.doesNotMatch(html,/<style| style="/);
+assert.doesNotMatch(code,/'step'/);
+for (const name of ['task-step','task-row','meter','task-devices','file-job']) assert.ok(css.includes('.'+name),name);
 class Element {
   constructor() { this.value = ''; this.children = []; }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
   setAttribute(key, value) { this[key] = value; }
   querySelector() { return null; }
+  showModal() { this.open = true; }
+  close() { if (this.open) { this.open = false; this.onclose?.(); } }
 }
 const nodes = Object.fromEntries(Array.from(html.matchAll(/ id="([^"]+)"/g),m=>[m[1],new Element()]));
 const $ = id => nodes[id];
@@ -101,7 +112,9 @@ const mock = {
   $('recipe').onchange();
   $('selectAll').onclick();
   const e = {preventDefault(){}};
+  $('btn-new').onclick();
   await Promise.all([mock.submit(e),mock.submit(e)]);
+  assert.equal($('formDialog').open,true);
   assert.equal(writes.length,1);
   assert.equal(writes[0].steps.length,2);
   assert.equal(writes[0].steps[0].limits,undefined);
@@ -111,14 +124,25 @@ const mock = {
   failure=false;
   await mock.submit(e);
   assert.deepEqual(writes[1],writes[0]);
+  assert.equal($('formDialog').open,false);
+  assert.equal($('detailDialog').open,true);
   assert.equal($('cancel').hidden,false);
   await mock.cancelRun();
   assert.deepEqual(writes[2],{action:'cancel'});
+  $('detailClose').onclick();
+  assert.equal($('detailDialog').open,false);
   await mock.toggleNotify();
   assert.equal(notices.length,0);
   const page = {events:[{seq:2,stamp:124,subject:'run-1',kind:'ok',detail:'build'}],cursor:2};
   mock.ingest(page);
   mock.ingest(page);
   assert.equal(notices.length,1);
+  const many=Array.from({length:7},(_,i)=>({...file,id:'tx-'+i}));
+  mock.drawFiles(many);
+  assert.equal($('fileJobs').children.length,3);
+  $('filesMoreButton').onclick();
+  assert.equal($('fileJobs').children.length,7);
+  $('filesMoreButton').onclick();
+  assert.equal($('fileJobs').children.length,3);
   console.log('work UI passed: transfer diagnostics, inventory, digest pinning, schedule, retry, cancellation, notifications');
 })().catch(err=>{console.error(err);process.exitCode=1;});
