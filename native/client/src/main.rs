@@ -1,5 +1,6 @@
 //! Small controller for the public HTTP API. No implicit shell or command retry.
 mod copy;
+mod lan;
 mod transfer;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -13,6 +14,9 @@ use url::{Host, Url};
 #[derive(Parser)]
 #[command(version, about = "team-workers control client (Rust)")]
 struct Args {
+    /// Prefer a paired local device, require direct access, or use only the Hub.
+    #[arg(long, value_enum, env = "TW_MODE")]
+    mode: Option<lan::Mode>,
     #[arg(long, env = "REMOTE_SERVER", hide_env_values = true)]
     base: Option<String>,
     #[arg(long, env = "REMOTE_TOKEN", hide_env_values = true)]
@@ -27,6 +31,11 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Discover and pair with a device on this network.
+    Lan {
+        #[command(subcommand)]
+        action: lan::Command,
+    },
     #[command(alias = "devices")]
     List,
     Create {
@@ -35,7 +44,7 @@ enum Action {
         #[arg(default_value = "")]
         platform: String,
     },
-    /// Run an approved command and return the Hub receipt.
+    /// Run an approved command and return its receipt.
     Exec(Execution),
     /// Start an approved command in the background.
     Start(Execution),
@@ -138,17 +147,47 @@ fn valid_id(id: &str) -> bool {
 
 #[derive(Default, Deserialize)]
 struct Config {
+    mode: Option<lan::Mode>,
     #[serde(default)]
     transfer_aliases: HashMap<String, String>,
     server: Option<String>,
     token: Option<String>,
 }
 
+enum Route {
+    Remote {
+        base: Url,
+        http: Client,
+        token: HeaderValue,
+    },
+    Direct(lan::Direct),
+}
 struct Hub {
-    base: Url,
-    http: Client,
-    token: HeaderValue,
+    route: Route,
     aliases: HashMap<String, String>,
+}
+impl Action {
+    fn target(&self) -> Option<&str> {
+        match self {
+            Self::Exec(e) | Self::Start(e) => Some(&e.device_id),
+            Self::Job { device_id, .. }
+            | Self::Cancel { device_id, .. }
+            | Self::FileList { device_id, .. }
+            | Self::Upload { device_id, .. }
+            | Self::Download { device_id, .. } => Some(device_id),
+            _ => None,
+        }
+    }
+}
+impl Config {
+    fn load(args: &Args) -> Result<Self> {
+        if let Some(path) = &args.config {
+            let raw = std::fs::read(path).context("无法读取控制端配置")?;
+            serde_json::from_slice(&raw).map_err(|_| anyhow::anyhow!("控制端配置 JSON 无效"))
+        } else {
+            Ok(Self::default())
+        }
+    }
 }
 
 fn server(raw: &str) -> Result<Url> {
@@ -176,13 +215,7 @@ fn server(raw: &str) -> Result<Url> {
     Ok(base)
 }
 impl Hub {
-    fn new(args: &Args) -> Result<Self> {
-        let config: Config = if let Some(path) = &args.config {
-            let raw = std::fs::read(path).context("无法读取控制端配置")?;
-            serde_json::from_slice(&raw).map_err(|_| anyhow::anyhow!("控制端配置 JSON 无效"))?
-        } else {
-            Config::default()
-        };
+    fn new(args: &Args, config: Config) -> Result<Self> {
         let base = server(
             args.base
                 .as_deref()
@@ -209,18 +242,22 @@ impl Hub {
             .timeout(Duration::from_secs(90))
             .build()?;
         Ok(Self {
-            base,
-            token,
-            http,
+            route: Route::Remote { base, token, http },
             aliases: config.transfer_aliases,
         })
     }
     async fn task(&self, id: &str, tool: &str, args: Value) -> Result<Value> {
-        self.api(
-            "api/tasks",
-            Some(&json!({"device_id":id, "tool":tool, "arguments":args})),
-        )
-        .await
+        if let Route::Direct(d) = &self.route {
+            return d.task(id, tool, args).await;
+        }
+        let mut receipt = self
+            .api(
+                "api/tasks",
+                Some(&json!({"device_id":id, "tool":tool, "arguments":args})),
+            )
+            .await?;
+        receipt["route"] = json!("hub");
+        Ok(receipt)
     }
     async fn execute(&self, exec: Execution, background: bool) -> Result<Value> {
         let tool = if background { "start_job" } else { "exec" };
@@ -234,17 +271,20 @@ impl Hub {
         self.task(&exec.device_id, tool, params).await
     }
     async fn api(&self, path: &str, body: Option<&Value>) -> Result<Value> {
-        let url = self.base.join(path)?;
+        let Route::Remote { base, http, token } = &self.route else {
+            anyhow::bail!("当前操作需要 Hub")
+        };
+        let url = base.join(path)?;
         ensure!(
-            url.origin() == self.base.origin() && url.path().starts_with(self.base.path()),
+            url.origin() == base.origin() && url.path().starts_with(base.path()),
             "无效的 API 路径"
         );
         let request = match body {
-            Some(value) => self.http.post(url).json(value),
-            None => self.http.get(url),
+            Some(value) => http.post(url).json(value),
+            None => http.get(url),
         };
         let mut response = request
-            .header("X-Control-Token", self.token.clone())
+            .header("X-Control-Token", token.clone())
             .send()
             .await?;
         let status = response.status();
@@ -275,26 +315,62 @@ async fn main() -> Result<()> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("TLS provider already selected"))?;
-    let hub = Hub::new(&args)?;
-    let out = match args.action {
-        Action::List => {
-            let list = hub.api("api/devices", None).await?;
-            if !args.json {
-                for d in list["devices"].as_array().context("设备列表无效")? {
-                    let fields = [
-                        "device_id",
-                        "display_name",
-                        "platform",
-                        "status",
-                        "last_seen",
-                    ]
-                    .map(|key| d[key].as_str().unwrap_or("").replace(char::is_control, " "));
-                    println!("{}", fields.join(" | "));
-                }
-                return Ok(());
+    let cfg = Config::load(&args)?;
+    let mode = args.mode.or(cfg.mode).unwrap_or_default();
+    if let Action::Lan { action } = &args.action {
+        ensure!(
+            mode != lan::Mode::Hub,
+            "Hub 模式不启用局域网，请指定 --mode lan"
+        );
+        let out = lan::manage(&lan::path(&args, &cfg)?, action).await?;
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    let book = if mode != lan::Mode::Hub
+        && (args.action.target().is_some() || matches!(args.action, Action::List))
+    {
+        lan::read(&lan::path(&args, &cfg)?)?
+    } else {
+        None
+    };
+    if matches!(args.action, Action::List) {
+        let list = lan::list(&args, cfg, mode, book).await?;
+        if !args.json {
+            for d in list["devices"].as_array().context("设备列表无效")? {
+                let fields = [
+                    "device_id",
+                    "display_name",
+                    "platform",
+                    "status",
+                    "last_seen",
+                    "route",
+                ]
+                .map(|key| d[key].as_str().unwrap_or("").replace(char::is_control, " "));
+                println!("{}", fields.join(" | "));
             }
-            list
+            return Ok(());
         }
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    let direct = match (args.action.target(), book) {
+        (Some(id), Some(b)) => b.route(id).await?,
+        _ => None,
+    };
+    let hub = if let Some(d) = direct {
+        Hub {
+            route: Route::Direct(d),
+            aliases: cfg.transfer_aliases,
+        }
+    } else {
+        ensure!(
+            mode != lan::Mode::Lan,
+            "没有可用的局域网配对连接，或操作需要 Hub"
+        );
+        Hub::new(&args, cfg)?
+    };
+    let out = match args.action {
+        Action::List | Action::Lan { .. } => unreachable!(),
         Action::Create { name, platform } => {
             let v = hub
                 .api(

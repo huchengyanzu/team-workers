@@ -4,6 +4,7 @@ mod config;
 mod exec;
 use tw_files::{files, transfer};
 mod info;
+mod lan;
 #[cfg(target_os = "macos")]
 mod login;
 mod peer;
@@ -63,6 +64,8 @@ struct Args {
 type App = Arc<Device>;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 struct Device {
+    lan: RwLock<Option<Arc<lan::Service>>>,
+    lan_error: RwLock<String>,
     path: PathBuf,
     config: watch::Sender<Arc<Config>>,
     status: RwLock<(&'static str, &'static str, u64)>,
@@ -90,7 +93,13 @@ impl Runtime {
             cfg,
         })
     }
-    async fn execute(&self, id: &str, tool: &str, mut args: Value) -> Result<Value> {
+    async fn execute(
+        &self,
+        id: &str,
+        tool: &str,
+        mut args: Value,
+        scope: Option<&CancellationToken>,
+    ) -> Result<Value> {
         if tool == "start_job" && args.get("recipe").is_some() {
             let cfg = self.cfg.clone();
             args = tokio::task::spawn_blocking(move || info::recipe(&cfg, &args)).await??;
@@ -107,7 +116,10 @@ impl Runtime {
                 let params = args.clone();
                 tokio::task::spawn_blocking(move || files.dispatch(&tool, &params)).await?
             } else {
-                self.executor.dispatch(tool, &args).await
+                match scope {
+                    Some(token) => self.executor.dispatch_scoped(tool, &args, token).await,
+                    None => self.executor.dispatch(tool, &args).await,
+                }
             };
             result.unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}))
         };
@@ -121,7 +133,7 @@ impl Runtime {
     }
     async fn command(&self, task_id: String, tool: String, args: Value) -> Message {
         let mut result = self
-            .execute(&task_id, &tool, args)
+            .execute(&task_id, &tool, args, None)
             .await
             .unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
         if matches!(tool.as_str(), "exec" | "start_job") {
@@ -241,7 +253,8 @@ async fn supervise(app: &App, once: bool, web: bool) -> Result<()> {
     let mut updates = app.config.subscribe();
     loop {
         let cfg = updates.borrow_and_update().clone();
-        if !cfg.configured() {
+        app.lan_error.write().clear();
+        if !cfg.configured() && cfg.lan_mode() != "lan" {
             app.set("unconfigured", "请在本机填写配对信息");
             ensure!(web, "--no-web 需要已配对的设备配置");
             if once {
@@ -259,8 +272,32 @@ async fn supervise(app: &App, once: bool, web: bool) -> Result<()> {
             }
             Err(e) => return Err(e),
         };
+        let mut listeners = JoinSet::new();
+        if runtime.cfg.lan_mode() != "hub" {
+            match lan::Service::open(&app.path, &runtime.cfg) {
+                Ok(service) => {
+                    *app.lan.write() = Some(service.clone());
+                    listeners.spawn(service.listen(runtime.clone()));
+                }
+                Err(e) => {
+                    if !web && runtime.cfg.lan_mode() == "lan" {
+                        return Err(e);
+                    }
+                    *app.lan_error.write() = e.to_string();
+                    eprintln!("[device] 局域网服务启动失败 {e}");
+                }
+            }
+        }
         let mut backoff = 1;
         loop {
+            if runtime.cfg.lan_mode() == "lan" {
+                if app.lan.read().is_some() {
+                    app.set("lan", "");
+                } else {
+                    app.set("offline", "局域网服务启动失败");
+                }
+                tokio::select! { _=app.stop.cancelled()=>break, _=updates.changed()=>break }
+            }
             app.set("connecting", "");
             let result = tokio::select! {
                 _=app.stop.cancelled()=>break,
@@ -289,6 +326,8 @@ async fn supervise(app: &App, once: bool, web: bool) -> Result<()> {
             }
             backoff = (backoff * 2).min(30);
         }
+        app.lan.write().take();
+        listeners.shutdown().await;
         runtime.executor.shutdown().await;
         if app.stop.is_cancelled() || once {
             return Ok(());
@@ -321,6 +360,8 @@ async fn main() -> Result<()> {
     })?;
     let cfg = Config::load(&path)?;
     let app = Arc::new(Device {
+        lan: Default::default(),
+        lan_error: Default::default(),
         path,
         config: watch::channel(Arc::new(cfg)).0,
         status: RwLock::new(("unconfigured", "", info::timestamp())),

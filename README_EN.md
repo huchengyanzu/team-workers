@@ -8,6 +8,7 @@ Manage macOS, Windows, Linux and NAS devices through a self-hosted Hub. Each dev
 
 | Goal | First step |
 | --- | --- |
+| Control a computer on your LAN | [Enable direct access](docs/lan.md) in local device settings, run `team-workers-client lan pair DEVICE_ID`, and confirm the code and permissions on the device. Paired clients can run approved commands and transfer files while the Hub is offline. |
 | Connect a computer | Sign in to your Hub, create a device under Devices, then choose a package in the Download Center |
 | Host a Hub | Try the local walkthrough below, then review the [Linux service and reverse proxy guide](docs/rust.md#linux-常驻服务) |
 | Connect an AI assistant | Download the [device-remote Skill](packaging/native/skill/README.md) and configure your Hub URL and control token |

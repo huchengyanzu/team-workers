@@ -44,8 +44,12 @@ impl End<'_> {
             } => {
                 args["path"] = json!(path);
                 args["ack_risk"] = json!(ack);
-                let body = json!({"device_id":did,"arguments":args});
-                let value = hub.api("api/transfer", Some(&body)).await?;
+                let value = if matches!(hub.route, super::Route::Direct(_)) {
+                    hub.task(did, "transfer", args).await?["result"].take()
+                } else {
+                    let body = json!({"device_id":did,"arguments":args});
+                    hub.api("api/transfer", Some(&body)).await?
+                };
                 ensure!(
                     value["ok"] == true,
                     "{}",
@@ -145,8 +149,13 @@ pub async fn run(
         state["complete"] == true && state["sha256"] == sha,
         "文件校验失败，请使用 --restart"
     );
+    let route = if matches!(hub.route, super::Route::Direct(_)) {
+        "lan"
+    } else {
+        "hub"
+    };
     Ok(
-        json!({"ok":true,"device_id":did,"path":path,"size":size,"sha256":sha,"resumed_bytes":resumed,
+        json!({"ok":true,"route":route,"device_id":did,"path":path,"size":size,"sha256":sha,"resumed_bytes":resumed,
         "elapsed_ms":start.elapsed().as_millis()}),
     )
 }

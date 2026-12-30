@@ -367,7 +367,22 @@ impl Executor {
         )
         .await;
     }
+    pub fn scope(&self) -> CancellationToken {
+        self.cancel.child_token()
+    }
+    pub fn contains_job(&self, id: &str) -> bool {
+        self.jobs.lock().contains_key(id)
+    }
     pub async fn dispatch(&self, tool: &str, args: &Value) -> Result<Value> {
+        self.dispatch_scoped(tool, args, &self.cancel).await
+    }
+    pub async fn dispatch_scoped(
+        &self,
+        tool: &str,
+        args: &Value,
+        scope: &CancellationToken,
+    ) -> Result<Value> {
+        ensure!(!scope.is_cancelled(), "任务授权已撤销");
         if matches!(tool, "query_job" | "cancel_job") {
             let id = args["job_id"].as_str().context("job_id 缺失")?;
             let job = self.jobs.lock().get(id).cloned().context("job 不存在")?;
@@ -432,7 +447,7 @@ impl Executor {
             exit: None,
             elapsed: Duration::ZERO,
         });
-        let stop = self.cancel.child_token();
+        let stop = scope.child_token();
         let job = Arc::new(Job {
             id: new_id("job"),
             pid,

@@ -44,6 +44,9 @@ async fn owner(local: u16, peer: u16) -> bool {
     let mut cmd = tokio::process::Command::new(exe);
     cmd.args([
         "-nP",
+        // Query sockets without waiting on an unrelated network volume.
+        "-b",
+        "-w",
         "-a",
         "-u",
         &uid.to_string(),
@@ -195,6 +198,49 @@ async fn route(
         );
     }
     let result = match (method.as_str(), path) {
+        ("GET" | "POST", "/api/local/lan") => {
+            let _save = w.write.lock().await;
+            let change = || -> Result<Value> {
+                let cfg = app.config.borrow().clone();
+                let mut action = None;
+                if method == Method::POST {
+                    let data: Value = serde_json::from_slice(&body)?;
+                    if data["action"] == "mode" {
+                        let mode = data["mode"].as_str().context("缺少模式")?;
+                        anyhow::ensure!(mode != "auto" || cfg.configured(), "自动模式需先配置 Hub");
+                        let mut next = cfg.as_ref().clone();
+                        if mode == "lan" && !next.configured() {
+                            if next.device_id.is_empty() {
+                                next.device_id = tw_protocol::new_id("lan");
+                            }
+                            next.allowlist.get_or_insert_with(Vec::new);
+                        }
+                        next.extra.insert("lan_mode".into(), json!(mode));
+                        next.validate()?;
+                        next.files()?;
+                        next.save(&app.path)?;
+                        app.lan.write().take();
+                        app.config.send_replace(Arc::new(next));
+                        return Ok(json!({"ok":true,"mode":mode}));
+                    }
+                    action = Some(data);
+                }
+                let service = app.lan.read();
+                if let Some(service) = service.as_ref() {
+                    let mut v = service.local(action.as_ref())?;
+                    v["ready"] = json!(true);
+                    v["mode"] = json!(cfg.lan_mode());
+                    Ok(v)
+                } else {
+                    anyhow::ensure!(action.is_none(), "局域网服务尚未启动");
+                    Ok(json!({"mode":cfg.lan_mode(),"ready":false,"error":&*app.lan_error.read()}))
+                }
+            };
+            match change() {
+                Ok(v) => v,
+                Err(e) => return reply(StatusCode::BAD_REQUEST, json!({"error":e.to_string()})),
+            }
+        }
         ("GET", "/api/local/config") => app.config.borrow().public(),
         ("GET", "/api/local/status") => {
             let (state, error, changed) = *app.status.read();
@@ -265,6 +311,7 @@ async fn route(
             match saved {
                 Ok(Ok(next)) => {
                     let public = next.public();
+                    app.lan.write().take();
                     app.config.send_replace(Arc::new(next));
                     json!({"ok":true,"config":public})
                 }

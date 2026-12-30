@@ -84,6 +84,25 @@ def verify_device(binary, triple, runtimes):
             raise ValueError(f"rebuild {binary} with TW_RUNTIME_DIR={runtimes}")
 
 
+def mac_app(mac, temp):
+    app = temp / "team-workers-device.app"
+    contents = app / "Contents"
+    copy(mac, contents / "MacOS/team-workers-device-mac", 0o755)
+    copy(PACK / "icon.icns", contents / "Resources/icon.icns")
+    version = subprocess.check_output([mac, "--version"], text=True).split()[-1]
+    (contents / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "com.teamworkers.device", "CFBundlePackageType": "APPL",
+        "CFBundleExecutable": "team-workers-device-mac", "CFBundleIconFile": "icon.icns",
+        "CFBundleDisplayName": "team-workers 设备端 (Rust)", "CFBundleName": "team-workers Device",
+        "CFBundleShortVersionString": version, "CFBundleVersion": "17",
+        "NSLocalNetworkUsageDescription": "开启局域网直连后，发布本机服务并接受已授权控制端的加密连接。",
+        "NSBonjourServices": ["_tw-control._udp"],
+        "CFBundleInfoDictionaryVersion": "6.0", "LSMinimumSystemVersion": "11.0",
+    }))
+    sign(app)
+    return app
+
+
 def assemble(out, temp, target, assist, runtimes):
     def binary(key, kind):
         triple = TARGETS[key]
@@ -104,19 +123,7 @@ def assemble(out, temp, target, assist, runtimes):
         verify_device(binary(key, "device"), triple, runtimes)
     mac = universal("device", out / "team-workers-rust-mac")
     client = universal("client", temp / "client")
-    app = temp / "team-workers-device.app"
-    contents = app / "Contents"
-    copy(mac, contents / "MacOS/team-workers-device-mac", 0o755)
-    copy(PACK / "icon.icns", contents / "Resources/icon.icns")
-    version = subprocess.check_output([mac, "--version"], text=True).split()[-1]
-    (contents / "Info.plist").write_bytes(plistlib.dumps({
-        "CFBundleIdentifier": "com.teamworkers.device", "CFBundlePackageType": "APPL",
-        "CFBundleExecutable": "team-workers-device-mac", "CFBundleIconFile": "icon.icns",
-        "CFBundleDisplayName": "team-workers 设备端 (Rust)", "CFBundleName": "team-workers Device",
-        "CFBundleShortVersionString": version, "CFBundleVersion": "16",
-        "CFBundleInfoDictionaryVersion": "6.0", "LSMinimumSystemVersion": "11.0",
-    }))
-    sign(app)
+    app = mac_app(mac, temp)
     package(app, out / "team-workers-rust-macos.app.zip", app=True)
     copy(binary("windows-x64", "device"), out / "team-workers-rust-win.exe", 0o755)
     copy(assist, out / "team-workers-rust-assist.exe", 0o755)

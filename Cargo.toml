@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["native/protocol", "native/files", "native/hub", "native/device", "native/client"]
+members = ["native/protocol", "native/files", "native/hub", "native/device", "native/client", "native/lan"]
 # The existing standalone helpers are built with their own --locked manifests.
 exclude = ["native/quic-rust", "benchmarks/quic-rust"]
 
@@ -32,6 +32,7 @@ tokio = { version = "~1.54.2", features = ["fs", "io-util", "macros", "net", "pr
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tw-files = { path = "native/files" }
 tw-protocol = { path = "native/protocol" }
+tw-lan = { path = "native/lan" }
 url = "2"
 
 [profile.release]

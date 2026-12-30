@@ -77,6 +77,8 @@ mkdir -p "$HOME/.team-workers-rust-trial/files"
 
 ### 3. 使用控制端
 
+同一局域网可使用 [QUIC 直连和离线配对](lan.md)。纯局域网模式无需下方 Hub 令牌。直连回执通过本机审计查证，`task` 查询只适用于 Hub 任务。
+
 在第三个终端设置 Hub 地址和刚签发的令牌。命令行也支持 `--config /绝对路径/config.local.json`，复用现有 Agent Skill 的 `server`、`token` 和可选的 `transfer_aliases`。地址或令牌的命令行参数优先于环境变量，环境变量优先于配置文件。切换服务地址时需单独提供新令牌。远程连接使用 HTTPS 和 WSS。
 
 ```sh

@@ -97,7 +97,7 @@ else
     cp "$dir/$prog$ext" "$pkg/"
   done
 fi
-cp LICENSE docs/rust.md "$pkg/"
+cp LICENSE docs/rust.md docs/lan.md "$pkg/"
 if [[ -z $ext ]]; then
   cp packaging/smoke_native.sh "$pkg/"
 fi

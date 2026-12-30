@@ -8,6 +8,7 @@
 
 | 你的目标 | 第一步 |
 | --- | --- |
+| 同一局域网直接控制 | [开启直连和离线配对](docs/lan.md)，已配对的 Rust 控制端可在 Hub 离线时执行命令、上传和下载 |
 | 接入一台电脑 | 登录已有 Hub，在「设备」创建设备，再到「下载中心」选择对应平台的设备端 |
 | 自己搭建 Hub | 按下方步骤本机试用，正式部署参考 [Linux 服务与反向代理](docs/rust.md#linux-常驻服务) |
 | 让 AI 操作已授权设备 | 从下载中心获取 [device-remote Skill](packaging/native/skill/README.md)，配置自己的 Hub 地址和控制令牌 |
@@ -21,6 +22,8 @@
 | `team-workers-hub` | 服务器 | 内嵌 Web 管理台、HTTP API、设备长连接、SQLite、账号、授权和审计 |
 | `team-workers-device` | 每台受控设备 | 本机配对、命令白名单、后台作业、文件访问与传输 |
 | `team-workers-client` | 操作者或 AI 助手所在电脑 | 查询设备、提交命令、查看任务回执、上传下载和发起设备间传输 |
+
+设备端默认沿用 Hub。需要直连时，在设备本机开启「局域网优先」或「仅局域网」，在控制端运行 `team-workers-client lan discover` 和 `team-workers-client lan pair 设备ID`。由设备主人核对配对码并授权后，控制端可自动直连。详见[连接方式与撤销授权](docs/lan.md)。
 
 设备间传输在自动模式下依次尝试 QUIC、WebRTC 和 Hub 中转。可在任务中心查看进度、暂停、恢复和取消。详见[传输机制](docs/transfers.md)和 [Rust CLI 示例](docs/rust.md#3-使用控制端)。
 

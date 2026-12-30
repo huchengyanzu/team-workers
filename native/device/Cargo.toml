@@ -37,6 +37,7 @@ tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 tokio-util.workspace = true
 tw-protocol.workspace = true
+tw-lan.workspace = true
 url.workspace = true
 
 [target.'cfg(unix)'.dependencies]

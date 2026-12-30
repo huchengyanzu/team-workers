@@ -83,6 +83,41 @@
       </div>
     </div>
 
+    <section class="card card-pad col gap-3 hidden" id="lan-panel" style="overflow-wrap:anywhere">
+      <div class="row-between" style="flex-wrap:wrap;gap:10px">
+        <div class="card-title">连接方式</div>
+        <div class="row gap-2" style="align-items:center;flex-wrap:wrap">
+          <select id="lan-mode" class="input" style="width:auto" aria-label="连接方式">
+            <option value="hub">仅 Hub</option>
+            <option value="auto">局域网优先 · Hub 备用</option>
+            <option value="lan">仅局域网 · 可离线</option>
+          </select>
+          <button type="button" class="btn btn-primary btn-sm" id="lan-apply">应用</button>
+        </div>
+      </div>
+      <div class="card-sub" id="lan-status" role="status"></div>
+      <div id="lan-live" class="hidden col gap-3">
+        <div class="row gap-2" style="align-items:center;flex-wrap:wrap">
+          <button type="button" id="lan-pair" class="btn btn-primary btn-sm">允许新配对</button>
+          <span id="lan-help" class="card-sub"></span>
+        </div>
+        <div id="lan-request" class="hidden col gap-3">
+          <strong id="lan-peer"></strong>
+          <div class="card-sub">请核对控制端指纹并输入该终端显示的 8 位配对码。只授权给你信任的人。</div>
+          <input class="input input-mono" id="lan-code" aria-label="配对码" placeholder="8 位配对码" maxlength="8" inputmode="numeric" autocomplete="off">
+          <label><input type="checkbox" id="lan-commands"> 运行白名单命令（解释器等命令也能访问文件）</label>
+          <label><input type="checkbox" id="lan-files"> 访问指定目录中的文件</label>
+          <div class="card-sub" id="lan-files-hint"></div>
+          <div><button type="button" class="btn btn-primary" id="lan-approve">确认授权</button></div>
+        </div>
+        <div id="lan-peers" class="col gap-2"></div>
+        <details>
+          <summary>设备指纹与手动连接</summary>
+          <div id="lan-invites" class="card-sub"></div>
+        </details>
+      </div>
+    </section>
+
     <!-- 步骤条 -->
     <div class="steps" id="steps">
       <button class="step active" data-step="1" type="button"><b>1</b>连接参数</button>
@@ -266,6 +301,77 @@
       return { status: r.status, ok: r.ok, data: data };
     }
 
+    var lanMode = 'hub', pendingPeer = '', lanBusy = false, lanSnapshot = '';
+    function showLan(d) {
+      $('lan-panel').classList.remove('hidden');
+      if (!lanSnapshot || lanMode !== d.mode) $('lan-mode').value = d.mode;
+      lanMode = d.mode;
+      $('lan-live').classList.toggle('hidden', !d.ready);
+      $('lan-status').textContent = d.ready
+        ? d.device_id + ' · QUIC · ' + (d.mdns ? '已开启局域网发现' : '等待可用的局域网，可尝试手动连接')
+        : (d.error || (d.mode === 'hub' ? '局域网直连已关闭。开启后将向本地网络广播设备 ID 和公开证书。' : '正在启动局域网服务…'));
+      $('lan-pair').textContent = d.pairing ? '拒绝并关闭配对（' + d.remaining + ' 秒）' : '允许新配对';
+      $('lan-pair').onclick = function () { changeLan({action: d.pairing ? 'deny' : 'pair'}); };
+      var snapshot = JSON.stringify(Object.assign({}, d, {remaining: 0}));
+      if (snapshot === lanSnapshot) return;
+      lanSnapshot = snapshot;
+      pendingPeer = d.pending ? d.pending.fingerprint : '';
+      $('lan-request').classList.toggle('hidden', !pendingPeer);
+      $('lan-code').value = '';
+      $('lan-files').checked = $('lan-commands').checked = false;
+      if (!d.ready) return;
+      $('lan-help').textContent = d.pairing ? '在控制端运行 team-workers-client lan pair ' + d.device_id : '配对后可自动连接。撤销仅影响直连权限。';
+      if (pendingPeer) {
+        $('lan-peer').textContent = d.pending.name + ' · ' + d.pending.address + ' · ' + pendingPeer;
+        $('lan-files').disabled = !d.files_available;
+        $('lan-files-hint').textContent = d.files_available ? '' : '文件授权需先保存指定目录，且不能包含设备配置目录。';
+      }
+      var peers = $('lan-peers'); clear(peers);
+      d.peers.forEach(function (p) {
+        var label = p.name + ' · ' + [p.commands && '命令', p.files && '文件'].filter(Boolean).join(' / ');
+        peers.appendChild(el('div', {cls:'row-between'}, [
+          el('div', {}, [el('strong', {text:label}), el('div', {cls:'card-sub',text:p.fingerprint})]),
+          el('button', {cls:'btn btn-sm', text:'撤销', attrs:{type:'button'}, on:{click:function () {
+            if (confirm('撤销 ' + p.name + ' 的直连授权并断开其连接？')) changeLan({action:'revoke',fingerprint:p.fingerprint});
+          }}})
+        ]));
+      });
+      var box = $('lan-invites'); clear(box);
+      box.appendChild(el('p', {text:'设备指纹 ' + d.fingerprint}));
+      d.invites.forEach(function (invite,i) {
+        box.appendChild(el('p', {text:d.addresses[i]}));
+        box.appendChild(el('code', {text:'team-workers-client lan pair ' + d.device_id + ' --invite ' + invite}));
+      });
+    }
+    async function refreshLan() {
+      if (lanBusy) return;
+      var before = lanSnapshot;
+      try {
+        var r = await api('/api/local/lan');
+        if (!lanBusy && before === lanSnapshot && r.ok && r.data.mode) showLan(r.data);
+      } catch (e) {}
+    }
+    async function changeLan(body) {
+      if (lanBusy) return;
+      lanBusy = true;
+      try {
+        var r = await api('/api/local/lan', {method:'POST',body:body});
+        if (!r.ok) return toast(r.data.error || '操作失败', 'err');
+        if (body.action === 'mode') { window.location.reload(); return; }
+        showLan(r.data);
+      } catch (e) { toast('无法连接本机服务', 'err'); }
+      finally { lanBusy = false; }
+    }
+    $('lan-apply').onclick = function () {
+      if ($('lan-mode').value !== lanMode && confirm('切换会重启连接并丢弃表单中未保存的修改。开启直连会在本地网络广播设备 ID 和公开证书，请仅在可信网络使用。继续？'))
+        changeLan({action:'mode',mode:$('lan-mode').value});
+    };
+    $('lan-approve').onclick = function () {
+      changeLan({action:'approve',fingerprint:pendingPeer,code:$('lan-code').value,commands:$('lan-commands').checked,files:$('lan-files').checked});
+    };
+    refreshLan();
+    setInterval(function () { if (!document.hidden && lanMode !== 'hub') refreshLan(); }, 2000);
+
     /* ---------- 开机自启动 / 退出程序 ---------- */
     var startupSaving = false, lastStartup = null;
     function showStartup(d) {
@@ -369,6 +475,7 @@
 
     /* ---------- 连接状态 ---------- */
     var STATUS = {
+      lan: {title:'局域网待命',desc:'仅接受已授权的直连任务，未连接 Hub',icon:'✓',orb:'online',badge:'badge-success'},
       unconfigured: { title: '未配置', desc: '请填写连接参数并保存', icon: '◌', orb: '', badge: '' },
       connecting:   { title: '连接中', desc: '正在与服务端建立长链…', icon: '◌', orb: 'connecting', badge: 'badge-warning' },
       online:       { title: '在线', desc: '已连接，等待接收指令', icon: '✓', orb: 'online', badge: 'badge-success' },
@@ -482,13 +589,14 @@
         $('server-url').value = d.server_url || '';
         $('device-id').value = d.device_id || '';
         // 私钥不回显（连掩码也不显示）：输入框始终留空；已配置时旁边绿标提示，想换直接填新值。
-        keyConfigured = !!d.configured;
+        keyConfigured = d.lan_mode ? !!d.key_masked : !!d.configured;
         $('dev-key').value = '';
         $('key-config-badge').classList.toggle('hidden', !keyConfigured);
         $('dev-key').placeholder = keyConfigured ? '如需更换，直接填入新私钥；留空则保持不变' : '创建设备时下发的一次性私钥';
         $('key-hint').textContent = keyConfigured
           ? '已配置（不回显）。如需更换，直接填入新值即可。'
           : '首次配置必填，由服务端创建设备时下发。';
+        if (d.lan_mode === 'lan') $('key-hint').textContent = '仅局域网模式无需 Hub 地址和私钥。变更设备 ID、服务器或私钥会重置直连配对。';
         $('display-name').value = d.display_name || '';
         if (d.platform) $('platform').value = d.platform;
         allowedRoots = Array.isArray(d.allowed_roots) ? d.allowed_roots.slice() : [];
@@ -661,10 +769,11 @@
         err.textContent = '已选择“仅指定目录”，请先添加允许访问的目录。';
         return;
       }
-      if (!cfg.server_url || !cfg.device_id) { err.textContent = '服务端地址和设备 ID 为必填项。'; return; }
+      if (lanMode === 'lan' && !cfg.device_id) { err.textContent = '请保留局域网设备 ID。'; return; }
+      if (lanMode !== 'lan' && (!cfg.server_url || !cfg.device_id)) { err.textContent = '服务端地址和设备 ID 为必填项。'; return; }
       // 仅首次配置（尚无已保存私钥）要求填私钥；已配置时留空 = 保持原值，可直接改其它项
-      if (!keyConfigured && !cfg.key) { err.textContent = '首次配置需填写私钥（由服务端创建设备时下发）。'; return; }
-      if (!/^wss?:\/\//i.test(cfg.server_url)) { err.textContent = '服务端地址需以 ws:// 或 wss:// 开头。'; return; }
+      if (lanMode !== 'lan' && !keyConfigured && !cfg.key) { err.textContent = '首次配置需填写私钥（由服务端创建设备时下发）。'; return; }
+      if (cfg.server_url && !/^wss?:\/\//i.test(cfg.server_url)) { err.textContent = '服务端地址需以 ws:// 或 wss:// 开头。'; return; }
       var btn = $('btn-save'); btn.disabled = true; btn.textContent = '保存中…';
       try {
         var res = await api('/api/local/config', { method: 'POST', body: cfg });

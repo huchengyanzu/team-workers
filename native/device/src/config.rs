@@ -86,9 +86,9 @@ fn check_dir(path: &Path) -> Result<()> {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
+    pub(crate) fn read_private(path: &Path) -> Result<Option<Vec<u8>>> {
         if !path.try_exists()? && path.symlink_metadata().is_err() {
-            return Ok(Self::default());
+            return Ok(None);
         }
         check_dir(path)?;
         let meta = path.symlink_metadata()?;
@@ -128,12 +128,42 @@ impl Config {
         }
         let mut raw = Vec::new();
         file.take(1024 * 1024 + 1).read_to_end(&mut raw)?;
+        Ok(Some(raw))
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        let Some(raw) = Self::read_private(path)? else {
+            return Ok(Self::default());
+        };
         let cfg: Self = serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
             .map_err(|_| anyhow::anyhow!("配置 JSON 无效"))?;
         cfg.validate()?;
         Ok(cfg)
     }
+    pub fn lan_mode(&self) -> &str {
+        self.extra
+            .get("lan_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("hub")
+    }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.lan_mode(), "hub" | "lan" | "auto"),
+            "无效连接模式"
+        );
+        ensure!(
+            self.lan_mode() != "auto" || self.configured(),
+            "自动模式需要完整的 Hub 配置"
+        );
+        if self.lan_mode() != "hub" {
+            ensure!(
+                !self.device_id.is_empty()
+                    && self
+                        .device_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+                "无效的局域网设备 ID"
+            );
+        }
         ensure!(
             self.extra
                 .get("policy_mode")
@@ -193,6 +223,9 @@ impl Config {
         if let Some(names) = &self.allowlist {
             return names.clone();
         }
+        if self.lan_mode() == "lan" && !self.configured() {
+            return Vec::new();
+        }
         let defaults = if cfg!(windows) {
             "whoami,hostname,ipconfig,tasklist,where"
         } else {
@@ -215,7 +248,7 @@ impl Config {
             self.allowlist.clone().unwrap_or_default()
         };
         json!({"server_url":self.server_url,"device_id":self.device_id,"platform":self.platform,
-            "display_name":self.display_name,"configured":self.configured(),"key_masked":if self.key.is_empty(){""}else{"********"},
+            "display_name":self.display_name,"configured":self.configured() || self.lan_mode()=="lan","lan_mode":self.lan_mode(),"key_masked":if self.key.is_empty(){""}else{"********"},
             "allowlist":names,"allowed_roots":self.allowed_roots,"new_install_with_tools":crate::tools::get().is_some() && self.allowlist.is_none() && !self.configured() && self.device_id.is_empty() && self.key.is_empty()})
     }
     pub fn updated(&self, body: &Value) -> Result<Self> {
@@ -242,6 +275,10 @@ impl Config {
             && (!self.key.is_empty() || !self.server_url.is_empty())
         {
             raw["key"] = json!("");
+            // Keep the owner able to finish the two-step Hub address change.
+            if self.lan_mode() == "auto" {
+                raw["lan_mode"] = json!("hub");
+            }
         } else if let Some(key) = body
             .get("key")
             .and_then(Value::as_str)
@@ -254,6 +291,9 @@ impl Config {
         Ok(next)
     }
     pub fn save(&self, path: &Path) -> Result<()> {
+        Self::save_private(path, self)
+    }
+    pub(crate) fn save_private(path: &Path, data: &impl Serialize) -> Result<()> {
         let parent = path.parent().context("需要配置目录")?;
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -267,7 +307,7 @@ impl Config {
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         #[cfg(windows)]
         crate::windows::trusted(tmp.path(), crate::windows::Access::Private)?;
-        tmp.write_all(&serde_json::to_vec_pretty(self)?)?;
+        tmp.write_all(&serde_json::to_vec_pretty(data)?)?;
         tmp.as_file().sync_all()?;
         tmp.persist(path)?;
         Ok(())
