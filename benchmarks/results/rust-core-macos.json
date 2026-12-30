@@ -1,0 +1,162 @@
+{
+  "host": "Darwin 27.2.0 arm64",
+  "python": "3.13.12",
+  "params": {
+    "rounds": 5,
+    "calls": 80,
+    "mib": 8
+  },
+  "sha256": "d5dfa88fe35d8654d632048e418f37d0596b4ea08bd7f0607ca69aaf1a8a39a5",
+  "samples": {
+    "rust": [
+      {
+        "list_ms": 0.3667,
+        "file_list_ms": 0.9844,
+        "exec_ms": 3.0364,
+        "list_rps_8": 5735.9578,
+        "control_cpu_ms": 261.921,
+        "upload_mib_s": 87.6982,
+        "download_mib_s": 107.8135,
+        "file_cpu_ms": 76.827,
+        "hub_rss_mib": 23.1719,
+        "device_rss_mib": 23.0781
+      },
+      {
+        "list_ms": 0.3791,
+        "file_list_ms": 0.764,
+        "exec_ms": 3.0176,
+        "list_rps_8": 5440.4035,
+        "control_cpu_ms": 267.5413,
+        "upload_mib_s": 82.5889,
+        "download_mib_s": 94.5543,
+        "file_cpu_ms": 86.2399,
+        "hub_rss_mib": 22.0781,
+        "device_rss_mib": 23.6562
+      },
+      {
+        "list_ms": 0.3458,
+        "file_list_ms": 0.941,
+        "exec_ms": 3.3946,
+        "list_rps_8": 5494.6627,
+        "control_cpu_ms": 282.5451,
+        "upload_mib_s": 88.1656,
+        "download_mib_s": 103.7427,
+        "file_cpu_ms": 80.2514,
+        "hub_rss_mib": 23.0156,
+        "device_rss_mib": 21.125
+      },
+      {
+        "list_ms": 0.4029,
+        "file_list_ms": 1.0782,
+        "exec_ms": 3.0828,
+        "list_rps_8": 5898.1463,
+        "control_cpu_ms": 279.8971,
+        "upload_mib_s": 85.2766,
+        "download_mib_s": 107.2225,
+        "file_cpu_ms": 78.8582,
+        "hub_rss_mib": 23.9844,
+        "device_rss_mib": 21.25
+      },
+      {
+        "list_ms": 0.3023,
+        "file_list_ms": 0.7252,
+        "exec_ms": 2.8662,
+        "list_rps_8": 5828.3195,
+        "control_cpu_ms": 247.5198,
+        "upload_mib_s": 88.6513,
+        "download_mib_s": 105.9839,
+        "file_cpu_ms": 77.9515,
+        "hub_rss_mib": 22.6875,
+        "device_rss_mib": 23.8281
+      }
+    ],
+    "python": [
+      {
+        "list_ms": 1.1952,
+        "file_list_ms": 5.0797,
+        "exec_ms": 17.6716,
+        "list_rps_8": 1320.054,
+        "control_cpu_ms": 1351.7923,
+        "upload_mib_s": 17.1561,
+        "download_mib_s": 17.372,
+        "file_cpu_ms": 824.1183,
+        "hub_rss_mib": 69.3438,
+        "device_rss_mib": 87.3281
+      },
+      {
+        "list_ms": 1.219,
+        "file_list_ms": 5.3903,
+        "exec_ms": 18.0271,
+        "list_rps_8": 1274.6604,
+        "control_cpu_ms": 1378.9605,
+        "upload_mib_s": 16.5029,
+        "download_mib_s": 17.4748,
+        "file_cpu_ms": 832.3721,
+        "hub_rss_mib": 74.6406,
+        "device_rss_mib": 91.6719
+      },
+      {
+        "list_ms": 1.1557,
+        "file_list_ms": 4.8461,
+        "exec_ms": 16.7656,
+        "list_rps_8": 1283.9477,
+        "control_cpu_ms": 1290.0337,
+        "upload_mib_s": 16.8486,
+        "download_mib_s": 17.3067,
+        "file_cpu_ms": 831.386,
+        "hub_rss_mib": 73.625,
+        "device_rss_mib": 94.2344
+      },
+      {
+        "list_ms": 1.1895,
+        "file_list_ms": 4.8003,
+        "exec_ms": 24.048,
+        "list_rps_8": 1317.1525,
+        "control_cpu_ms": 1376.2723,
+        "upload_mib_s": 17.2284,
+        "download_mib_s": 17.4609,
+        "file_cpu_ms": 820.054,
+        "hub_rss_mib": 70.0469,
+        "device_rss_mib": 93.7031
+      },
+      {
+        "list_ms": 1.2202,
+        "file_list_ms": 5.1161,
+        "exec_ms": 16.8621,
+        "list_rps_8": 1194.7208,
+        "control_cpu_ms": 1335.808,
+        "upload_mib_s": 15.9862,
+        "download_mib_s": 16.6734,
+        "file_cpu_ms": 859.6723,
+        "hub_rss_mib": 76.3438,
+        "device_rss_mib": 96.125
+      }
+    ]
+  },
+  "median": {
+    "rust": {
+      "list_ms": 0.3667,
+      "file_list_ms": 0.941,
+      "exec_ms": 3.0364,
+      "list_rps_8": 5735.9578,
+      "control_cpu_ms": 267.5413,
+      "upload_mib_s": 87.6982,
+      "download_mib_s": 105.9839,
+      "file_cpu_ms": 78.8582,
+      "hub_rss_mib": 23.0156,
+      "device_rss_mib": 23.0781
+    },
+    "python": {
+      "list_ms": 1.1952,
+      "file_list_ms": 5.0797,
+      "exec_ms": 17.6716,
+      "list_rps_8": 1283.9477,
+      "control_cpu_ms": 1351.7923,
+      "upload_mib_s": 16.8486,
+      "download_mib_s": 17.372,
+      "file_cpu_ms": 831.386,
+      "hub_rss_mib": 73.625,
+      "device_rss_mib": 93.7031
+    }
+  }
+}

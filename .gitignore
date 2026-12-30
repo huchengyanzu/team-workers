@@ -44,3 +44,10 @@ dist/
 # .NET Windows desktop helper
 prototype/ws_remote/windows/bin/
 prototype/ws_remote/windows/obj/
+
+# Rust workspace and local Hub/device state
+/target/
+**/device.json
+**/hub.db
+**/hub.db-*
+**/*.hub.lock

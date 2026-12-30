@@ -1,5 +1,13 @@
 # team-workers 设备端 · 三端可执行程序
 
+## Rust 原生包
+
+发布到管理台时请使用[全平台 Rust 下载中心构建说明](native/README.md)，其中包含 macOS App、Windows 诊断、Linux 桌面、NAS 和 AI Skill 的打包步骤。
+
+在仓库根目录执行 `packaging/build_native.sh`。默认打包本机架构，macOS 可用 `--universal-macos` 合并 Apple Silicon 和 Intel 版本。已配置交叉工具链时，可用 `--target <Rust 目标三元组>`。压缩包与校验文件写入 `target/packages/`，不会自动发布。详见[构建、验证与兼容范围](../docs/rust.md)。
+
+## 原有设备端发行包
+
 把本目录的程序拷到任意机器，**双击/运行即可**——不需要装 Python、不需要装依赖。首次运行后用浏览器填一次服务端地址和私钥，就永久上线（重启自动重连）。
 
 ## QUIC 构建依赖（0.9.0）

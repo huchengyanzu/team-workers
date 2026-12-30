@@ -1,0 +1,90 @@
+{
+  "host": "Darwin 27.2.0 arm64",
+  "python": "3.13.12",
+  "params": {
+    "rounds": 5,
+    "mib": 32
+  },
+  "sha256": "28d58d754167ffb5952100c5fb3277ceb03c67720bdd81141ba0ca677cf0d803",
+  "poll_ms": 10,
+  "samples": {
+    "rust": [
+      {
+        "cold_mib_s": 86.4789,
+        "reused_mib_s": 101.2583,
+        "delta_ms": 96.6941,
+        "relay_mib_s": 329.5328
+      },
+      {
+        "cold_mib_s": 77.1708,
+        "reused_mib_s": 84.58,
+        "delta_ms": 91.6526,
+        "relay_mib_s": 309.9068
+      },
+      {
+        "cold_mib_s": 57.1428,
+        "reused_mib_s": 101.937,
+        "delta_ms": 96.9305,
+        "relay_mib_s": 341.3998
+      },
+      {
+        "cold_mib_s": 92.1424,
+        "reused_mib_s": 98.8283,
+        "delta_ms": 88.5565,
+        "relay_mib_s": 309.4618
+      },
+      {
+        "cold_mib_s": 84.0332,
+        "reused_mib_s": 92.6748,
+        "delta_ms": 90.4494,
+        "relay_mib_s": 303.3115
+      }
+    ],
+    "python": [
+      {
+        "cold_mib_s": 44.1822,
+        "reused_mib_s": 47.0174,
+        "delta_ms": 128.8392,
+        "relay_mib_s": 28.5999
+      },
+      {
+        "cold_mib_s": 44.0093,
+        "reused_mib_s": 47.5644,
+        "delta_ms": 118.5784,
+        "relay_mib_s": 28.8137
+      },
+      {
+        "cold_mib_s": 44.2084,
+        "reused_mib_s": 46.0743,
+        "delta_ms": 128.0696,
+        "relay_mib_s": 28.266
+      },
+      {
+        "cold_mib_s": 44.2581,
+        "reused_mib_s": 48.7752,
+        "delta_ms": 128.2908,
+        "relay_mib_s": 28.8636
+      },
+      {
+        "cold_mib_s": 42.6237,
+        "reused_mib_s": 32.9797,
+        "delta_ms": 472.8728,
+        "relay_mib_s": 28.3248
+      }
+    ]
+  },
+  "median": {
+    "rust": {
+      "cold_mib_s": 84.0332,
+      "reused_mib_s": 98.8283,
+      "delta_ms": 91.6526,
+      "relay_mib_s": 309.9068
+    },
+    "python": {
+      "cold_mib_s": 44.1822,
+      "reused_mib_s": 47.0174,
+      "delta_ms": 128.2908,
+      "relay_mib_s": 28.5999
+    }
+  }
+}

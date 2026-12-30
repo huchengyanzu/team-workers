@@ -4,6 +4,10 @@
 
 [苹果原生 QUIC、Go、Rust 的文件传输对比](QUIC.md)包含 macOS 和 Windows 实测数据、选型建议及复测命令。
 
+## Rust 和 Python 完整链路
+
+[测试方法和中位数](../docs/rust.md#本机结果)按工作负载对比两套 Hub 与设备进程，均使用临时数据库和测试文件。控制链路脚本 [rust_core.py](rust_core.py) 测 HTTP、WebSocket、执行、文件上传下载和内存，见[五轮样本](results/rust-core-macos.json)。双设备脚本 [rust_peers.py](rust_peers.py) 测 QUIC 首次连接、连接复用、增量同步及 Hub 中转，见[五轮样本](results/rust-peers-macos.json)。
+
 ## 运行
 
 在仓库根目录使用已安装 `requirements-p2p.txt` 的 Python 3.11+ 环境。原生对照组要求 macOS 15 以上以及包含 Network.framework 的 Swift 工具链。程序把编译产物和每次新建的测试证书放在临时目录中，客户端仅接受这枚证书。测试身份仅导入内存。

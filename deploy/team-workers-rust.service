@@ -1,0 +1,28 @@
+[Unit]
+Description=team-workers Rust Hub
+After=network-online.target
+Wants=network-online.target
+Conflicts=team-workers.service
+
+[Service]
+Type=simple
+User=team-workers
+Group=team-workers
+WorkingDirectory=/opt/team-workers
+EnvironmentFile=/opt/team-workers/.env
+ExecStart=/opt/team-workers/team-workers-hub \
+  --host 127.0.0.1 --ws-port 18765 --http-port 18766 \
+  --db /opt/team-workers/data/hub.db \
+  --downloads /opt/team-workers/ui/downloads --cookie-secure
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/team-workers/data
+PrivateTmp=yes
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

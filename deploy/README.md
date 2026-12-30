@@ -1,5 +1,11 @@
 # team-workers 部署
 
+## Rust Hub
+
+[原生版部署与回退步骤](../docs/rust.md#替换已有-hub)使用 `deploy/team-workers-rust.service`。Hub 内置管理台，运行时使用单个 `team-workers-hub` 可执行文件。默认服务账号为 `team-workers`，需能读写数据库目录。切换前先停旧服务，备份 SQLite、配置和下载目录，同一数据库只启动一个 Hub。原有 HTTPS 和 WSS 反代端口保持不变。
+
+## Python Hub
+
 服务端是纯 Python 标准库 + `websockets` 的常驻进程，推荐部署在 Linux 主机上，
 前面用 Caddy / Nginx 终止 TLS 并反代到本机回环端口。仓库提供 systemd 示例
 `deploy/team-workers.service`，其余步骤与具体云厂商无关。

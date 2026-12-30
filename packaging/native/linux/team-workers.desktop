@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=team-workers Rust Device
+Name[zh_CN]=team-workers Rust 设备端
+Comment=Open the local device settings
+Exec=team-workers-device --open-browser
+TryExec=team-workers-device
+Icon=team-workers-device
+Terminal=false
+Categories=Utility;Network;

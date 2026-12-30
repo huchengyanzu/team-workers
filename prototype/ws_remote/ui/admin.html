@@ -276,23 +276,23 @@
           </div>
         </section>
 
-        <!-- ============ 视图 5：下载中心（纯静态 + UA 检测，不调 API） ============ -->
+        <!-- Download cards reflect the Rust packages actually installed on this Hub. -->
         <section id="view-downloads" class="view hidden">
           <div class="notice notice-brand system-detect-bar" role="status" aria-live="polite">
             <span class="notice-icon" aria-hidden="true">ⓘ</span>
-            <span id="dl-detect-bar">正在检测你的系统…</span>
+            <span id="dl-detect-bar">正在读取可用下载…</span>
           </div>
-          <div class="dl-section">
-            <h3 class="dl-section-title">设备端程序<span class="dl-section-sub">安装到被控机器，用于建立远程连接</span></h3>
+          <div id="device-packages" class="dl-section hidden">
+            <h3 class="dl-section-title">Rust 设备端<span class="dl-section-sub">在需要连接的设备上运行，已有用户可沿用原配对配置。</span></h3>
             <div id="download-grid" class="download-grid"></div>
           </div>
-          <div class="dl-section">
-            <h3 class="dl-section-title">NAS 容器端<span class="dl-section-sub">群晖 / 飞牛等只能跑 Docker 的 NAS，以特权容器纳管整机</span></h3>
-            <div id="download-nas" class="download-grid"></div>
+          <div id="extra-packages" class="dl-section hidden">
+            <h3 class="dl-section-title">NAS 容器与 AI Skill<span class="dl-section-sub">分别使用 Rust 设备端和 Rust 控制端。</span></h3>
+            <div id="extra-grid" class="download-grid"></div>
           </div>
-          <div class="dl-section">
-            <h3 class="dl-section-title">AI Skill<span class="dl-section-sub">让 AI 助手远程执行命令、读写文件、管理设备</span></h3>
-            <div id="download-skill" class="download-grid"></div>
+          <div id="rust-packages" class="dl-section hidden">
+            <h3 class="dl-section-title">Rust 完整套件<span class="dl-section-sub">含设备端、控制端与 Hub，可按需独立运行。</span></h3>
+            <div id="rust-grid" class="download-grid"></div>
           </div>
         </section>
       </div>
@@ -1342,7 +1342,7 @@
     function reportHubVersion(data) {
       if (data && typeof data.hub_version === 'string') {
         hubVersion = data.hub_version;
-        $('hub-version').textContent = 'Hub v' + hubVersion;
+        $('hub-version').textContent = (data.hub_engine === 'rust' ? 'Rust Hub v' : 'Hub v') + hubVersion;
       }
     }
     function isOlderVersion(current, target) {
@@ -1387,6 +1387,7 @@
           field('可用磁盘 / 总量', info.health ? gb(h.disk_free_bytes) + ' / ' + gb(h.disk_total_bytes)
             : Number.isFinite(info.disk_free_gb) ? info.disk_free_gb + ' GiB / —' : '—'),
           field('接收速率', rate(h.rx_bytes_sec)), field('发送速率', rate(h.tx_bytes_sec)),
+          field('设备内核', info.engine === 'rust' ? 'Rust' : 'Python'),
           field('内置脚本环境', info.bundled ? 'Python ' + info.bundled.python + ' / Node.js ' + info.bundled.node : '未上报'),
           field('已启用的内置命令', ((info.cli || {}).enabled || []).join('、') || '—'),
           field('本机可用', tools.join('、') || '—'),
@@ -1742,137 +1743,68 @@
       }
     }
 
-    /* ---------- 视图：下载中心（纯静态内容 + UA 检测，不调 API） ---------- */
-    // 下载清单：path 统一走 /downloads/...，由 url() 拼接部署前缀
-    var DOWNLOADS = [
-      { platform: 'mac', glyph: 'M', label: 'macOS', name: '设备端 · macOS App',
-        file: 'team-workers-device.app.zip',
-        desc: 'Apple Silicon，内置 Python、pip、venv、Node.js、npm 和 npx。',
-        path: '/downloads/team-workers-device.app.zip' },
-      { platform: 'mac', glyph: 'M', label: 'macOS', name: '设备端 · macOS 命令行',
-        file: 'team-workers-device-mac',
-        desc: 'Apple Silicon 单文件，包含与 App 相同的 Python 和 Node.js 环境。',
-        path: '/downloads/team-workers-device-mac' },
-      { platform: 'win', glyph: 'W', label: 'Windows', name: '设备端 · Windows',
-        file: 'team-workers-device-win.exe',
-        desc: 'Windows x64，内置 Python、pip、venv、Node.js、npm、npx 和 .NET 10 桌面助手。',
-        path: '/downloads/team-workers-device-win.exe' },
-      { platform: 'win', glyph: 'W', label: 'Windows', name: 'Windows 配置脚本',
-        file: 'windows-setup.ps1',
-        desc: '不想开浏览器时用它生成 device.json，可选设置开机自启；需与 exe 放在同一目录。',
-        path: '/downloads/windows-setup.ps1' },
-      { platform: 'win', glyph: 'W', label: 'Windows', name: 'Windows 会话启动脚本',
-        file: 'windows-launch.ps1',
-        desc: '从已登录桌面选择普通或管理员模式。管理员模式需在设备本机确认。',
-        path: '/downloads/windows-launch.ps1' },
-      { platform: 'win', glyph: 'W', label: 'Windows', name: 'Windows 桌面协助与本机诊断',
-        file: 'windows-assist.ps1',
-        desc: '在已登录的桌面运行，检查屏幕、窗口、进程、依赖和服务。打开快速助手后由本人选择是否共享及控制。',
-        path: '/downloads/windows-assist.ps1' },
-      { platform: 'linux', glyph: 'L', label: 'Linux 命令行', name: '设备端 · Linux 命令行',
-        file: 'team-workers-device-linux',
-        desc: 'x86_64（glibc），内置 Python、pip、venv、Node.js、npm 和 npx，赋予执行权限后运行。',
-        path: '/downloads/team-workers-device-linux' },
-      { platform: 'linux', glyph: 'L', label: 'Linux 图形界面', name: '设备端 · Linux 图形界面',
-        file: 'team-workers-device-linux-desktop.zip',
-        desc: 'x86_64（glibc），含同款 Python 和 Node.js 环境、应用菜单启动器与图标。',
-        path: '/downloads/team-workers-device-linux-desktop.zip' }
-    ];
-    var SKILL_DOWNLOAD = {
-      platform: 'all', glyph: 'AI', label: '通用', name: 'device-remote skill',
-      file: 'device-remote.zip',
-      desc: '给 AI 助手用，安装后可远程执行命令 / 读写文件 / 管理设备。配合「用户管理」中的控制 Token（REMOTE_TOKEN）使用。',
-      path: '/downloads/device-remote.zip'
-    };
-    // NAS 容器端：不是可下载的单文件程序，跳仓库部署文档（外链，不经过 url() 前缀）
-    var NAS_DOWNLOAD = {
-      glyph: 'D', label: 'Docker · NAS', name: '设备端 · NAS 容器（Docker）',
-      file: 'Dockerfile + compose（自建）',
-      desc: '群晖 / 飞牛等只能跑 Docker 的 NAS：按文档在设备上本地构建镜像，以特权容器纳管整机。需先在「设备管理」新建设备拿到 ID 与私钥。支持 x86_64 / arm64，镜像包含 Python 和 Node.js 工具。',
-      doc: 'https://github.com/huchengyanzu/team-workers/blob/main/packaging/docker/README.md'
-    };
-    var PLATFORM_LABEL = { mac: 'macOS', win: 'Windows', linux: 'Linux' };
-
-    // UA 检测：仅在识别到明确平台时给出推荐，识别不出则不打扰
+    /* ---------- Rust 下载中心 ---------- */
+    var releases = [];
     function detectPlatform() {
-      var s = (String(navigator.userAgent || '') + ' ' + String(navigator.platform || '')).toLowerCase();
-      if (/android|iphone|ipad|ipod|cros|windows phone/.test(s)) return '';
-      if (/macintosh|mac os x|macintel/.test(s)) return navigator.maxTouchPoints > 1 ? '' : 'mac';
-      if (/arm64|aarch64|armv\d|i[3-6]86/.test(s)) return '';
-      if (/windows|win32|win64|wow64/.test(s)) return 'win';
-      if (/linux/.test(s)) return 'linux';
-      return '';
+      var agent = (navigator.userAgent + ' ' + navigator.platform).toLowerCase();
+      if (/android|iphone|ipad|ipod|cros|windows phone/.test(agent)) return '';
+      if (/macintosh|mac os x|macintel/.test(agent)) return navigator.maxTouchPoints > 1 ? '' : 'mac';
+      if (/armv\d|i[3-6]86/.test(agent)) return '';
+      if (/windows|win32|win64/.test(agent)) return /arm64|aarch64/.test(agent) ? '' : 'win';
+      return /linux/.test(agent) ? 'linux' : '';
     }
-
     function downloadCard(item, recommended) {
-      var head = el('div', { cls: 'dl-head' }, [
-        el('span', { cls: 'dl-icon', text: item.glyph }),
-        el('div', { cls: 'grow' }, [
-          el('div', { cls: 'dl-title', text: item.name }),
-          el('div', { cls: 'dl-file', text: item.file })
+      var path = url('/downloads/' + item.file);
+      var glyph = ({mac:'M',win:'W',linux:'L'})[item.os] || ({nas:'D',skill:'AI'})[item.kind] || 'R';
+      var info = el('div', { cls:'dl-head' }, [
+        el('span', {cls:'dl-icon', text:glyph}),
+        el('div', {cls:'grow'}, [
+          el('div', {cls:'dl-title',text:item.name || item.platform}),
+          el('div', {cls:'dl-file',text:item.file})
         ])
       ]);
-      var foot = el('div', { cls: 'dl-foot' }, [
-        recommended ? badge('推荐 · 请核对架构', 'badge-brand') : badge(item.label, 'badge-plain'),
-        el('a', {
-          cls: 'btn btn-sm ' + (recommended ? 'btn-primary' : 'btn-ghost'),
-          title: '下载 ' + item.file,
-          attrs: { href: url(item.path), download: '' },
-          text: '⬇ 下载'
-        })
+      var size = item.bytes >= 1048576 ? (item.bytes / 1048576).toFixed(1) + ' MiB' : Math.ceil(item.bytes / 1024) + ' KiB';
+      var foot = el('div', {cls:'dl-foot'}, [
+        el('span', {cls:'dl-section-sub',text:size}),
+        item.checksum && el('a', {cls:'dl-hash',title:'下载 ' + item.file + ' 的校验文件',attrs:{href:path+'.sha256',download:''},text:'SHA-256'}),
+        el('a', { cls:'btn btn-sm '+(recommended?'btn-primary':'btn-ghost'), title:'下载 '+item.file,
+          attrs:{href:path,download:'','aria-label':'下载 '+item.file}, text:'⬇ 下载' })
       ]);
-      return el('div', { cls: 'card dl-card' + (recommended ? ' dl-recommended' : '') }, [
-        head, el('div', { cls: 'dl-desc', text: item.desc }), foot
-      ]);
-    }
-
-    // 外链文档卡片：与下载卡片同款样式，但按钮打开文档而非下载文件（避免 url() 前缀污染外链）
-    function docCard(item) {
-      var head = el('div', { cls: 'dl-head' }, [
-        el('span', { cls: 'dl-icon', text: item.glyph }),
-        el('div', { cls: 'grow' }, [
-          el('div', { cls: 'dl-title', text: item.name }),
-          el('div', { cls: 'dl-file', text: item.file })
-        ])
-      ]);
-      var foot = el('div', { cls: 'dl-foot' }, [
-        badge(item.label, 'badge-plain'),
-        el('a', {
-          cls: 'btn btn-sm btn-ghost', title: '查看部署文档',
-          attrs: { href: item.doc, target: '_blank', rel: 'noopener noreferrer' },
-          text: '📖 部署文档'
-        })
-      ]);
-      return el('div', { cls: 'card dl-card' }, [
-        head, el('div', { cls: 'dl-desc', text: item.desc }), foot
+      return el('div', {cls:'card dl-card'+(recommended?' dl-recommended':'')}, [
+        info, el('div', {cls:'row gap-2'}, [
+          recommended && badge('推荐','badge-brand'), badge(item.platform,'badge-plain')
+        ]), el('div',{cls:'dl-desc',text:item.desc || '解压后阅读 rust.md，按需运行原生程序。'}),foot
       ]);
     }
-
     function renderDownloads() {
-      var detected = detectPlatform();
-      var bar = $('dl-detect-bar');
-      if (bar) bar.textContent = detected
-        ? '已检测到你的系统为 ' + PLATFORM_LABEL[detected] + '，首选设备端已置顶并高亮；其他版本与平台包可按需下载。'
-        : '未能识别你的系统，请按实际平台自行选择下方安装包。';
-
-      var grid = $('download-grid');
-      if (grid) {
+      var detected = detectPlatform(), groups = {device:[],extra:[],rust:[]};
+      releases.forEach(function(item) {
+        if (!item || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(item.file) || !(item.bytes > 0)) return;
+        var group = item.kind === 'device' ? 'device' : item.kind === 'suite' ? 'rust' : 'extra';
+        groups[group].push(item);
+      });
+      var recommended = groups.device.find(function(it){return detected && it.os === detected;});
+      if (recommended) groups.device.sort(function(a,b){return Number(b.os === detected)-Number(a.os === detected);});
+      ['device','extra','rust'].forEach(function(group){
+        var grid = $(group === 'device' ? 'download-grid' : group+'-grid');
         clear(grid);
-        var list = DOWNLOADS.slice();
-        if (detected) list.sort(function (a, b) {
-          return (b.platform === detected ? 1 : 0) - (a.platform === detected ? 1 : 0);
-        });
-        var recommendedUsed = false;
-        list.forEach(function (item) {
-          var recommended = !!detected && item.platform === detected && !recommendedUsed;
-          if (recommended) recommendedUsed = true;
-          grid.appendChild(downloadCard(item, recommended));
-        });
+        groups[group].forEach(function(it){grid.appendChild(downloadCard(it, it === recommended));});
+        $(group+'-packages').classList.toggle('hidden', !grid.childElementCount);
+      });
+      $('dl-detect-bar').textContent = releases.length
+        ? (recommended ? '已为你推荐 ' + recommended.name + '。' : '') + 'Rust 设备端内置 Python、pip、venv 和 Node.js、npm、npx，无需另装。首次使用时在本机确认允许的命令。'
+        : '当前 Hub 尚未发布 Rust 下载包。';
+    }
+    async function loadDownloads() {
+      renderDownloads();
+      try {
+        var res = await api('/api/downloads');
+        if (!res.ok || !Array.isArray(res.data.packages)) throw new Error();
+        releases = res.data.packages;
+        renderDownloads();
+      } catch (e) {
+        $('dl-detect-bar').textContent = '未能刷新下载清单，请稍后重试。';
       }
-      var nasBox = $('download-nas');
-      if (nasBox) { clear(nasBox); nasBox.appendChild(docCard(NAS_DOWNLOAD)); }
-      var skillBox = $('download-skill');
-      if (skillBox) { clear(skillBox); skillBox.appendChild(downloadCard(SKILL_DOWNLOAD, false)); }
     }
 
     /* ---------- 导航与初始化 ---------- */
@@ -1885,7 +1817,7 @@
       else if (name === 'assist') return loadAssist();
       else if (name === 'logs') return loadLogs();
       else if (name === 'users') return loadUsers();
-      else if (name === 'downloads') renderDownloads();
+      else if (name === 'downloads') return loadDownloads();
     }
     function switchView(name) {
       if (name === 'users' && currentRole !== 'admin') return;
@@ -1908,6 +1840,7 @@
         var d = await r.json();
         var u = (d && (d.email || d.username)) || '管理员';
         reportHubVersion(d);
+        releases = Array.isArray(d.rust_packages) ? d.rust_packages : [];
         currentRole = (d && d.role) || '';
         currentUserId = (d && d.id != null) ? d.id : null;
         $('account-name').textContent = u + (currentRole === 'admin' ? ' · 管理员' : '');

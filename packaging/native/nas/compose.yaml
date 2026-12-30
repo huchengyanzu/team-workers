@@ -1,0 +1,13 @@
+services:
+  device:
+    build: .
+    image: team-workers-device:rust-local
+    user: "${TW_UID:-65532}:${TW_GID:-65532}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./config:/config
+      - ./shared:/shared:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m

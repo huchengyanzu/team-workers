@@ -1,0 +1,11 @@
+{
+  "server_url": "wss://workers.mycli.cn/ws",
+  "device_id": "",
+  "key": "",
+  "display_name": "NAS",
+  "platform": "nas-docker",
+  "allowlist": [],
+  "allowed_roots": ["/shared"],
+  "policy_mode": "enforce",
+  "audit_path": "/config/policy-audit.jsonl"
+}

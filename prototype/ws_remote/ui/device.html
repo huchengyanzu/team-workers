@@ -136,7 +136,7 @@
     <!-- 步骤 2：命令白名单 -->
     <section id="step-2" class="card card-pad hidden">
       <div class="card-title">命令白名单</div>
-      <div class="card-sub" style="margin-bottom:var(--sp-5)">仅白名单内的命令可被远程执行；留空表示拒绝全部命令，请至少勾选需要的命令</div>
+      <div class="card-sub" style="margin-bottom:var(--sp-5)">只勾选需要的命令，留空将拒绝全部命令。允许 Python、Node.js 或包管理器后，远端可以用当前账号的权限运行代码。请核对后再保存。</div>
       <div class="field">
         <div class="row-between" style="align-items:center;margin-bottom:6px">
           <label class="label" style="margin:0">常用命令（勾选允许执行）</label>
@@ -267,8 +267,9 @@
     }
 
     /* ---------- 开机自启动 / 退出程序 ---------- */
-    var startupSaving = false;
+    var startupSaving = false, lastStartup = null;
     function showStartup(d) {
+      lastStartup = d;
       $('autostart-toggle').disabled = !d.supported;
       $('autostart-toggle').checked = !!d.enabled;
       $('autostart-label').title = d.hint || '';
@@ -284,6 +285,7 @@
         if (!res.ok) throw new Error(res.data.error || '无法读取登录项');
         showStartup(res.data);
       } catch (e) {
+        if (lastStartup) showStartup(lastStartup);
         $('startup-hint').textContent = '读取登录项失败，请刷新重试。' + e.message;
       }
     }
@@ -443,7 +445,7 @@
           box.appendChild(kv('运行方式', '后台会话 · 桌面助手独立运行'));
         }
         box.appendChild(kv('平台 / 架构', (d.platform || '—') + ' / ' + (d.arch || '—')));
-        box.appendChild(kv('客户端 Python', d.python));
+        box.appendChild(d.engine === 'rust' ? kv('设备内核', 'Rust') : kv('客户端 Python', d.python));
         if (d.bundled) box.appendChild(kv('脚本环境', 'Python ' + d.bundled.python + ' · pip · venv / Node.js ' + d.bundled.node + ' · npm · npx'));
         box.appendChild(kv('CPU 逻辑核心', d.cpu_count));
         if (execution.session_id != null) {
@@ -474,9 +476,9 @@
     }
 
     /* ---------- 配置读取 ---------- */
-    async function loadConfig() {
+    async function loadConfig(saved) {
       try {
-        var res = await api('/api/local/config'); var d = res.data || {};
+        var d = saved || (await api('/api/local/config')).data || {};
         $('server-url').value = d.server_url || '';
         $('device-id').value = d.device_id || '';
         // 私钥不回显（连掩码也不显示）：输入框始终留空；已配置时旁边绿标提示，想换直接填新值。
@@ -640,8 +642,8 @@
       box.appendChild(kv('平台', $('platform').value || '自动检测'));
       box.appendChild(kv('私钥', $('dev-key').value ? '本次将更新为新值' : (keyConfigured ? '保持不变（不回显）' : '未配置')));
       box.appendChild(kv('白名单命令', allowlist.length ? allowlist.join(', ') : '（空 · 拒绝全部命令）'));
-      box.appendChild(kv('文件访问范围', (rootsMode === 'restricted' && allowedRoots.length)
-        ? ('仅 ' + allowedRoots.length + ' 个目录：' + allowedRoots.join('; '))
+      box.appendChild(kv('文件访问范围', rootsMode === 'restricted'
+        ? (allowedRoots.length ? '仅 ' + allowedRoots.length + ' 个目录：' + allowedRoots.join('; ') : '请先选择允许访问的目录')
         : '不限目录（可访问任意路径）'));
     }
     async function save() {
@@ -653,9 +655,12 @@
         display_name: $('display-name').value.trim(),
         platform: $('platform').value,
         allowlist: allowlist.slice(),
-        // restricted 模式但一个目录都没选 → 视为不限目录（避免文件工具完全不可用）
         allowed_roots: (rootsMode === 'restricted' ? allowedRoots.slice() : [])
       };
+      if (rootsMode === 'restricted' && !cfg.allowed_roots.length) {
+        err.textContent = '已选择“仅指定目录”，请先添加允许访问的目录。';
+        return;
+      }
       if (!cfg.server_url || !cfg.device_id) { err.textContent = '服务端地址和设备 ID 为必填项。'; return; }
       // 仅首次配置（尚无已保存私钥）要求填私钥；已配置时留空 = 保持原值，可直接改其它项
       if (!keyConfigured && !cfg.key) { err.textContent = '首次配置需填写私钥（由服务端创建设备时下发）。'; return; }
@@ -664,6 +669,12 @@
       try {
         var res = await api('/api/local/config', { method: 'POST', body: cfg });
         if (res.ok) {
+          await loadConfig(res.data && res.data.config);
+          if (res.data && res.data.config && !res.data.config.configured) {
+            gotoStep(1);
+            toast('服务器地址已变更，请核对地址并重新输入设备私钥。', 'err');
+            return;
+          }
           var st = await api('/api/local/status');
           var hint = (st.data && st.data.error) || '';
           if (hint) toast(hint);
